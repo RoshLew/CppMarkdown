@@ -170,7 +170,11 @@ void remember(std::vector<fs::path>& list, const fs::path& p) {
     if (list.size() > 10) list.resize(10);
 }
 
+bool isWord(const fs::path& p) { return lower(p.extension().wstring()) == L".docx"; }
+
 bool isDocument(const fs::path& p) {
+    // Word keeps a "~$name.docx" beside each document that it has open.
+    if (isWord(p)) return !p.filename().wstring().starts_with(L"~$");
     std::wstring e = lower(p.extension().wstring());
     return e == L".md" || e == L".markdown" || e == L".mdown" || e == L".mkd" || e == L".txt";
 }

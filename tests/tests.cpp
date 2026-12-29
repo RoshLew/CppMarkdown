@@ -1,5 +1,6 @@
 // Unit tests for the core. Exit code 1 if anything fails.
 #include <windows.h>
+#include <objbase.h>
 
 #include <atomic>
 #include <cstdio>
@@ -7,9 +8,11 @@
 #include <mutex>
 #include <thread>
 
+#include "../src/core/docx.h"
 #include "../src/core/edit.h"
 #include "../src/core/md.h"
 #include "../src/core/text.h"
+#include "zip.h"
 
 static std::atomic<int> passed, failed;
 
@@ -223,6 +226,115 @@ static void configTests() {
     OK(fuzzy(L"rdm", L"readme.md") && !fuzzy(L"xyz", L"readme.md") && fuzzy(L"read", L"readme.md") > fuzzy(L"read", L"r-e-a-d.md"));
 }
 
+// Word paragraphs and runs, as short as they can be written.
+static std::string P(const std::string& runs, const std::string& pr = {}) { return "<w:p>" + (pr.empty() ? pr : "<w:pPr>" + pr + "</w:pPr>") + runs + "</w:p>"; }
+static std::string R(const std::string& s, const std::string& pr = {}) { return "<w:r>" + (pr.empty() ? pr : "<w:rPr>" + pr + "</w:rPr>") + "<w:t xml:space=\"preserve\">" + s + "</w:t></w:r>"; }
+static std::string item(const std::string& s, int list, int level = 0) {
+    return P(R(s), "<w:numPr><w:ilvl w:val=\"" + std::to_string(level) + "\"/><w:numId w:val=\"" + std::to_string(list) + "\"/></w:numPr>");
+}
+static std::wstring W(const std::string& body, const std::string& rels = {}, std::vector<std::pair<std::string, std::string>> extra = {}) {
+    const std::string ns = "<?xml version=\"1.0\"?><w:X xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">";
+    auto level = [](int n, const char* format, const char* text) {
+        return "<w:lvl w:ilvl=\"" + std::to_string(n) + "\"><w:start w:val=\"1\"/><w:numFmt w:val=\"" + format + "\"/><w:lvlText w:val=\"" + text + "\"/></w:lvl>";
+    };
+    auto style = [](const char* id, const char* name, const char* rest) {
+        return std::string("<w:style w:type=\"paragraph\" w:styleId=\"") + id + "\"><w:name w:val=\"" + name + "\"/>" + rest + "</w:style>";
+    };
+    extra.push_back({"word/styles.xml", ns + style("H1", "heading 1", "<w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr>") + style("H2", "heading 2", "<w:basedOn w:val=\"H1\"/><w:pPr><w:outlineLvl w:val=\"1\"/></w:pPr>") +
+                                            style("Q", "Quote", "") + style("B2", "List Bullet 2", "<w:pPr><w:numPr><w:numId w:val=\"5\"/></w:numPr></w:pPr>") + style("T1", "toc 1", "") + "</w:X>"});
+    extra.push_back({"word/numbering.xml", ns + "<w:abstractNum w:abstractNumId=\"0\">" + level(0, "bullet", "o") + level(1, "bullet", "o") + "</w:abstractNum><w:abstractNum w:abstractNumId=\"1\">" +
+                                               level(0, "decimal", "%1.") + level(1, "lowerLetter", "%1.%2") + "</w:abstractNum><w:abstractNum w:abstractNumId=\"2\">" + level(0, "upperRoman", "%1.") + level(1, "decimal", "%2)") + "</w:abstractNum><w:abstractNum w:abstractNumId=\"3\">" + level(0, "bullet", "o") +
+                                               "</w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num>"
+                                               "<w:num w:numId=\"3\"><w:abstractNumId w:val=\"1\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"1\"/></w:lvlOverride></w:num>"
+                                               "<w:num w:numId=\"4\"><w:abstractNumId w:val=\"2\"/></w:num><w:num w:numId=\"5\"><w:abstractNumId w:val=\"3\"/></w:num></w:X>"});
+    working(fromUtf8(body));
+    auto r = docx::read(makeDocx(body, rels + makeRel("s", "styles", "styles.xml") + makeRel("n", "numbering", "numbering.xml"), extra), L"doc");
+    return r.error + r.text;
+}
+static void wordTests() {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return OK(false);
+    const std::string b = "<w:b/>", i = "<w:i/>", mono = "<w:rFonts w:ascii=\"Consolas\"/>";
+    EQ(W(P(R("Title", b), "<w:pStyle w:val=\"H1\"/>") + P(R("Sub"), "<w:pStyle w:val=\"H2\"/>") + P(R("text"))), L"# Title\n\n## Sub\n\ntext\n");
+    EQ(W(P(R("a ") + R("bo", b) + R("ld ", b) + R("both", b + i) + R(" c", "<w:b w:val=\"0\"/>"))), L"a **bold *both*** c\n");
+    // Marks go where Markdown accepts them.
+    EQ(W(P(R("Note:", b) + R("text"))), L"**Note**:text\n");
+    EQ(W(P(R("H") + R("2", "<w:vertAlign w:val=\"subscript\"/>") + R("O ") + R("u", "<w:u w:val=\"single\"/>") + R(" ") + R("s", "<w:strike/>") + R(" ") + R("m", "<w:highlight w:val=\"yellow\"/>"))),
+       L"H<sub>2</sub>O <u>u</u> ~~s~~ ==m==\n");
+    // Text that looks like Markdown is escaped, and only then.
+    EQ(W(P(R("snake_case [TBC] 5 &lt; 6, C:\\dir"))), L"snake_case [TBC] 5 < 6, C:\\dir\n");
+    EQ(W(P(R("a *b* &lt;tag&gt;")) + P(R("# no")) + P(R("\\\\server"))), L"a \\*b\\* \\<tag\\>\n\n\\# no\n\n\\\\\\\\server\n");
+    EQ(W(P(R("one") + "<w:r><w:br/></w:r>" + R("two") + "<w:r><w:br w:type=\"page\"/></w:r>")), L"one\\\ntwo\n");
+    EQ(W(P(R("x = 1;", mono)) + P(R("  y", mono)) + P(R("use ") + R("a`b", mono))), L"```\nx = 1;\n  y\n```\n\nuse ``a`b``\n");
+    EQ(W(item("a", 1) + item("b", 1, 1) + item("c", 1) + P(R("p"))), L"- a\n  - b\n- c\n\np\n");
+    EQ(W(item("a", 1) + P(R("b"), "<w:pStyle w:val=\"B2\"/>")), L"- a\n  - b\n");
+    EQ(W(item("a", 2) + item("b", 2, 1) + item("c", 2) + P(R("p")) + item("d", 2)), L"1. a\n   1. b\n2. c\n\np\n\n3. d\n");
+    EQ(W(item("a", 2) + item("b", 2) + item("c", 3)), L"1. a\n2. b\n1) c\n");  // a new list, not number 3
+    EQ(W(P(R("Scope"), "<w:pStyle w:val=\"H1\"/><w:numPr><w:numId w:val=\"4\"/></w:numPr>")), L"# I. Scope\n");
+    EQ(W(P(R("\xE2\x98\x90 open")) + P(R("\xE2\x98\x92 done"))), L"- [ ] open\n- [x] done\n");
+    EQ(W(P(R("a"), "<w:pStyle w:val=\"Q\"/>") + P(R("b"), "<w:pStyle w:val=\"Q\"/>")), L"> a\n>\n> b\n");
+    auto cell = [](const std::string& in, const char* pr = "") { return std::string("<w:tc><w:tcPr>") + pr + "</w:tcPr>" + in + "</w:tc>"; };
+    EQ(W("<w:tbl><w:tr>" + cell(P(R("A", b))) + cell(P(R("B|C"))) + "</w:tr><w:tr>" + cell(P(R("1")) + P(R("2"))) + cell(P("")) + "</w:tr><w:tr>" + cell(P(R("wide")), "<w:gridSpan w:val=\"2\"/>") + "</w:tr></w:tbl>"),
+       L"| A | B\\|C |\n| --- | --- |\n| 1<br>2 |  |\n| wide |  |\n");
+    EQ(W("<w:tbl><w:tr>" + cell(P(R("boxed"))) + "</w:tr></w:tbl>"), L"boxed\n");
+    // Accepted insertions stay and deletions go.
+    EQ(W(P("<w:ins>" + R("new") + "</w:ins><w:del>" + R("old") + "</w:del>" + R("hid", "<w:vanish/>"))), L"new\n");
+    EQ(W(P("<w:hyperlink r:id=\"l\">" + R("site") + "</w:hyperlink> " + "<w:hyperlink w:anchor=\"_T\">" + R("see") + "</w:hyperlink>") + P("<w:bookmarkStart w:name=\"_T\"/>" + R("My Part"), "<w:pStyle w:val=\"H1\"/>"),
+         makeRel("l", "hyperlink", "https://x.org/a(b)", true)),
+       L"[site](https://x.org/a%28b%29)[see](#my-part)\n\n# My Part\n");
+    auto field = [](const char* k) { return std::string("<w:r><w:fldChar w:fldCharType=\"") + k + "\"/></w:r>"; };
+    EQ(W(P(field("begin") + "<w:r><w:instrText> HYPERLINK \"http://a.b\" </w:instrText></w:r>" + field("separate") + R("go") + field("end") + R("!"))), L"[go](http://a.b)!\n");
+    EQ(W(P(field("begin")) + P(R("still here"))), L"still here\n");  // a broken field
+    EQ(W(P(R("Scope 1"), "<w:pStyle w:val=\"T1\"/>") + P(R("Work 2"), "<w:pStyle w:val=\"T1\"/>")), L"[TOC]\n");
+    EQ(W(P("<m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:sSup><m:e><m:r><m:t>b</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:den></m:f></m:oMath>")), L"$\\frac{a}{b^{2}}$\n");
+    const std::string ns = "<?xml version=\"1.0\"?><w:footnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:footnote w:id=\"7\">";
+    EQ(W(P(R("a") + "<w:r><w:footnoteReference w:id=\"7\"/></w:r>"), makeRel("f", "footnotes", "footnotes.xml"), {{"word/footnotes.xml", ns + P(R("note")) + P(R("more")) + "</w:footnote></w:footnotes>"}}),
+       L"a[^1]\n\n[^1]: note\n\n    more\n");
+    const std::string pic = P("<w:r><w:drawing><a:blip r:embed=\"p\"/></w:drawing></w:r>");
+    auto r = docx::read(makeDocx(pic + pic, makeRel("p", "image", "media/x.png"), {{"word/media/x.png", "PNGDATA"}}), L"My doc");
+    EQ(r.text, L"![Picture](images/My%20doc-1.png)\n\n![Picture](images/My%20doc-1.png)\n");
+    OK(r.pictures.size() == 1 && r.pictures[0].name == L"My doc-1.png" && r.pictures[0].bytes == "PNGDATA");
+    // A linked picture on a file share must not be asked for.
+    EQ(W(P(R("x") + "<w:r><w:drawing><a:blip r:link=\"p\"/></w:drawing></w:r>"), makeRel("p", "image", "file://server/x.png", true)), L"x\n");
+    for (std::string bad : {std::string(), std::string("text"), std::string("PK\x03\x04"), std::string("\xD0\xCF\x11\xE0"), makeZip({{"a", "b"}}), makeDocx("<w:p>"), makeDocx(P("")).substr(0, 700)}) OK(!docx::read(bad, L"x").error.empty());
+    std::string deep;
+    for (int k = 0; k < 5000; k++) deep += "<w:sdt>";
+    OK(!docx::read(makeDocx(deep), L"x").error.empty());
+    OK(isDocument(L"C:\\a.docx") && !isDocument(L"C:\\~$a.docx"));
+    // Any text must come out as it went in.
+    const char* bits[] = {"*", "**", "_", "`", "#", " ", " ", "a", "word", "[", "]", "(", ")", "!", "|", "&lt;", "&gt;", "&amp;", "&amp;amp;", "$", "=", "==", "~", "~~", "^", "\\", "-", "+", "1.", ":", "http://a.b", "[^1]", "\xC3\xA9"};
+    unsigned x = 7;
+    auto next = [&](size_t n) { return (x = x * 1103515245 + 12345) / 65536 % n; };
+    for (int file = 0; file < 30; file++) {
+        std::string body;
+        std::vector<std::wstring> want;
+        for (int k = 0; k < 100; k++) {
+            std::string runs, plain;
+            for (int j = 0; j < 8; j++) {
+                std::string t = bits[next(std::size(bits))];
+                plain += t;
+                runs += R(t, std::string(next(3) ? "" : b) + (next(3) ? "" : i));
+            }
+            for (auto [from, to] : {std::pair{"&lt;", "<"}, {"&gt;", ">"}, {"&amp;", "&"}})
+                for (size_t p = 0; (p = plain.find(from, p)) != plain.npos; p++) plain.replace(p, strlen(from), to);
+            std::erase(plain, ' ');
+            if (plain.empty()) continue;
+            body += P(runs);
+            want.push_back(fromUtf8(plain));
+        }
+        auto text = W(body);
+        size_t at = 0;
+        for (auto& w : want) {
+            size_t e = std::min(text.find(L"\n\n", at), text.size());
+            auto got = md::plain(md::parse(text.substr(at, e - at)));
+            std::erase(got, L' '), std::erase(got, L'\n');
+            EQ(got, w);
+            at = std::min(e + 2, text.size());
+        }
+        EQ(at, text.size());
+    }
+    CoUninitialize();
+}
+
 // Every operation on one input; crashes and hangs are what is looked for.
 static void everything(const std::wstring& s) {
     working(s);
@@ -274,6 +386,12 @@ int main(int argc, char** argv) {
     if (argc > 1) {  // renders a file, for trying things out
         auto b = readFile(argv[1]);
         if (!b) return 1;
+        if (isWord(argv[1])) {
+            if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
+            auto r = docx::read(*b, L"doc");
+            std::cout << toUtf8(r.error + r.text);
+            return !r.error.empty();
+        }
         std::cout << toUtf8(md::html(md::parse(decode(*b).text)));
         return 0;
     }
@@ -293,6 +411,7 @@ int main(int argc, char** argv) {
     };
     start([] { htmlTests(), blockTests(), styleTests(); });
     start([] { editTests(), fileTests(), configTests(); });
+    start(wordTests);
     start(hostileTests);
     for (unsigned seed : {1u, 2u, 3u, 4u}) start([seed] { randomTests(seed, 5000); });
     while (left) {

@@ -189,6 +189,27 @@ const md::Picture* loadPicture(const fs::path& file, int maxTwips, double scale,
     return out.png.empty() ? nullptr : &out;
 }
 
+bool convertMetafile(const std::string& bytes, const fs::path& png) {
+    IStream* in = SHCreateMemStream((const BYTE*)bytes.data(), (UINT)bytes.size());
+    if (!in) return false;
+    bool ok = false;
+    {
+        Gdiplus::Image src(in);
+        double w = src.GetWidth() / std::max(src.GetHorizontalResolution(), 1.f), h = src.GetHeight() / std::max(src.GetVerticalResolution(), 1.f);  // inches
+        if (src.GetLastStatus() == Gdiplus::Ok && w > 0 && h > 0) {
+            double dpi = std::min({192.0, 4000 / w, 4000 / h});
+            Gdiplus::Bitmap dst(std::max(int(w * dpi), 1), std::max(int(h * dpi), 1), PixelFormat24bppRGB);
+            dst.SetResolution((float)dpi, (float)dpi);
+            Gdiplus::Graphics g(&dst);
+            g.Clear(Gdiplus::Color(255, 255, 255));
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            ok = g.DrawImage(&src, 0, 0, (int)dst.GetWidth(), (int)dst.GetHeight()) == Gdiplus::Ok && dst.Save(png.c_str(), &PNG) == Gdiplus::Ok;
+        }
+    }
+    in->Release();
+    return ok;
+}
+
 // ---- PDF --------------------------------------------------------------------
 
 static fs::path edge() {

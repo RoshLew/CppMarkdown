@@ -2,6 +2,7 @@
 // Settings and documents go to a temporary folder. The clipboard is not used.
 // Pictures of the window are saved beside the report.
 #include "app.h"
+#include "../../tests/zip.h"
 
 #include <algorithm>
 
@@ -267,6 +268,41 @@ void exporting(const fs::path& dir) {
     check(e.empty() && s.starts_with("%PDF") && s.size() > 5000, "PDF export", e);
 }
 
+void word(const fs::path& dir) {
+    fs::path in = dir / L"My report.docx", to = dir / L"converted";
+    const std::string body = "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Strong</w:t></w:r><w:r><w:t xml:space=\"preserve\"> words</w:t></w:r></w:p>"
+                             "<w:p><w:r><w:drawing><a:blip r:embed=\"p\"/></w:drawing></w:r></w:p>";
+    const std::string png = readFile(dir / L"images" / L"box.png").value_or("");
+    const std::string bytes = makeDocx(body, makeRel("p", "image", "media/x.png"), {{"word/media/x.png", png}});
+    writeFile(in, bytes);
+    size_t n = app.docs.size();
+    check(app.open(in) && app.docs.size() == n + 1, "open a Word document");
+    settle();
+    check(getText(ed()) == L"**Strong** words\n\n![Picture](images/My%20report-1.png)\n", "Word text as Markdown", getText(ed()));
+    check(app.tab().path.empty() && !SendMessageW(ed(), EM_GETMODIFY, 0, 0), "it is a new, untouched document");
+    check(app.rendered.pictures.size() == 1, "its picture is in the preview before saving");
+    check(app.open(in) && app.docs.size() == n + 1, "an open Word document is not opened twice");
+    const fs::path media = app.tab().media;
+    check(!app.saveTo(app.tab(), in), "a Word document is never written over");
+    // The name of the picture is taken by another.
+    fs::create_directories(to / L"images");
+    writeFile(to / L"images" / L"My report-1.png", "other");
+    check(app.saveTo(app.tab(), to / L"My report.md"), "save it as Markdown");
+    settle();
+    check(readFile(to / L"images" / L"My report-1.png") == "other" && readFile(to / L"images" / L"My report-1-2.png") == png, "its picture is kept beside it");
+    check(readFile(to / L"My report.md").value_or("").find("(images/My%20report-1-2.png)") != std::string::npos, "and the address follows");
+    check(app.rendered.pictures.size() == 1 && !fs::exists(media), "the temporary pictures are gone");
+    check(readFile(in) == bytes, "the Word document is as it was");
+    app.closeTab(app.current);
+    app.open(in);
+    const fs::path again = app.tab().media;
+    check(fs::exists(again), "pictures are unpacked again");
+    app.closeTab(app.current);
+    check(!fs::exists(again) && app.docs.size() == n, "closing removes them");
+    writeFile(dir / L"bad.docx", "not a zip file");
+    check(!app.open(dir / L"bad.docx") && app.docs.size() == n, "a damaged Word document is refused");
+}
+
 void longDocument() {
     std::wstring s;
     for (int i = 0; s.size() < 116'000; i++) s += L"## Part " + std::to_wstring(i) + L"\n\nSome **bold** text with `code` and a [link](x.md) in it.\n\n- item *one*\n- item two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n";
@@ -329,6 +365,7 @@ int selfTest(const fs::path& to) {
     files(dir);
     previewing(dir, target.parent_path());
     exporting(dir);
+    word(dir);
     longDocument();
     for (auto& t : app.docs) SendMessageW(t->edit, EM_SETMODIFY, FALSE, 0);
     SendMessageW(app.hwnd, WM_CLOSE, 0, 0);

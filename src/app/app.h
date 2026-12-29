@@ -14,6 +14,7 @@
 
 #include "../../res/resource.h"
 #include "../core/config.h"
+#include "../core/docx.h"
 #include "../core/edit.h"
 #include "../core/md.h"
 #include "../core/text.h"
@@ -71,6 +72,8 @@ bool isPicture(const fs::path& p);
 // Loads and scales a picture for the preview. `pixelsPerTwip` is the screen's.
 const md::Picture* loadPicture(const fs::path& file, int maxTwips, double pixelsPerTwip, uint32_t background);
 void forgetPictures();
+// Draws an EMF or WMF picture into a PNG file.
+bool convertMetafile(const std::string& bytes, const fs::path& png);
 // Lays the page out with Microsoft Edge. Returns an error message or nothing.
 std::wstring htmlToPdf(const std::wstring& page, const fs::path& target);
 // Prints what `render` makes; it is given the page width in twips.
@@ -80,7 +83,9 @@ std::wstring printRtf(HWND owner, const std::wstring& title, const std::function
 
 struct Tab {
     HWND edit = nullptr;
-    fs::path path;
+    fs::path path;               // empty until it is saved
+    fs::path source;             // the Word document it was made from, until then
+    fs::path media;              // and a temporary folder that holds its pictures
     std::wstring name = L"Untitled";
     Encoding encoding = Encoding::Utf8;
     LineEnding ending = LineEnding::Crlf;
@@ -90,6 +95,12 @@ struct Tab {
     bool dirty = true;           // text changed since it was parsed
     bool composing = false;      // an input method is active
     wchar_t swallow = 0;         // character already handled on key down
+
+    Tab() = default;
+    Tab(const Tab&) = delete;
+    ~Tab() { dropMedia(); }
+    void dropMedia();
+    std::wstring stem() const { return !path.empty() ? path.stem().wstring() : !source.empty() ? source.stem().wstring() : L"Untitled"; }
 };
 
 struct App {
@@ -116,6 +127,7 @@ struct App {
     bool open(const fs::path& p);
     bool save(size_t i, bool as);
     bool saveTo(Tab& t, const fs::path& p);
+    bool keepPictures(Tab& t, const fs::path& dir);
     bool closeTab(size_t i);
     bool confirmClose(size_t i);
     bool checkDisk();            // false if the file could not be taken over

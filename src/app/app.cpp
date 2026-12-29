@@ -327,7 +327,7 @@ std::vector<fs::path> App::pickOpen(bool pictures) {
     std::vector<wchar_t> b(32768);
     OPENFILENAMEW o{sizeof o};
     o.hwndOwner = hwnd;
-    o.lpstrFilter = pictures ? L"Pictures\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.svg;*.webp\0All files\0*.*\0" : L"Documents\0*.md;*.markdown;*.mdown;*.mkd;*.txt\0All files\0*.*\0";
+    o.lpstrFilter = pictures ? L"Pictures\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.svg;*.webp\0All files\0*.*\0" : L"Documents\0*.md;*.markdown;*.mdown;*.mkd;*.txt;*.docx\0All files\0*.*\0";
     o.lpstrFile = b.data();
     o.nMaxFile = (DWORD)b.size();
     o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_EXPLORER | (pictures ? 0 : OFN_ALLOWMULTISELECT);
@@ -342,7 +342,8 @@ std::vector<fs::path> App::pickOpen(bool pictures) {
 fs::path App::pickSave(const std::wstring& name, const wchar_t* filter, const wchar_t* ext) {
     std::vector<wchar_t> b(32768);
     wcscpy_s(b.data(), b.size(), name.c_str());
-    std::wstring dir = tab().path.empty() ? settings.folder : tab().path.parent_path().wstring();
+    const fs::path& from = tab().path.empty() ? tab().source : tab().path;
+    std::wstring dir = from.empty() ? settings.folder : from.parent_path().wstring();
     OPENFILENAMEW o{sizeof o};
     o.hwndOwner = hwnd;
     o.lpstrFilter = filter;
@@ -371,6 +372,27 @@ void App::pickFolder() {
 }
 
 // ---- Tabs and files ---------------------------------------------------------
+
+void Tab::dropMedia() {
+    std::error_code ec;
+    if (!media.empty()) fs::remove_all(media, ec);
+    media.clear();
+}
+
+// Writes the pictures of a Word document where the preview can find them.
+static fs::path unpack(const std::vector<docx::Picture>& pictures) {
+    static int count = 0;
+    std::error_code ec;
+    if (pictures.empty()) return {};
+    fs::path dir = fs::temp_directory_path(ec) / (L"cppmark-word-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++count));
+    fs::create_directories(dir / L"images", ec);
+    for (auto& p : pictures) {
+        fs::path to = dir / L"images" / p.name;
+        if (!p.metafile) writeFile(to, p.bytes);
+        else convertMetafile(p.bytes, to);
+    }
+    return dir;
+}
 
 void App::newTab() {
     auto t = std::make_unique<Tab>();
@@ -420,7 +442,7 @@ bool App::open(const fs::path& given) {
     fs::path p = fs::weakly_canonical(given, ec);
     if (ec) p = fs::absolute(given, ec);
     for (size_t i = 0; i < docs.size(); i++)
-        if (lower(docs[i]->path.wstring()) == lower(p.wstring())) return select(i), true;
+        if (lower(docs[i]->path.wstring()) == lower(p.wstring()) || lower(docs[i]->source.wstring()) == lower(p.wstring())) return select(i), true;
     auto bytes = readFile(p);
     if (!bytes) {
         message(L"This file could not be opened:\n\n" + p.wstring(), MB_OK | MB_ICONWARNING);
@@ -428,7 +450,18 @@ bool App::open(const fs::path& given) {
         rebuildMenu();
         return false;
     }
-    Decoded d = decode(*bytes);
+    Decoded d;
+    docx::Result word;
+    if (isWord(p)) {
+        HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        word = docx::read(*bytes, p.stem().wstring());
+        SetCursor(old);
+        if (!word.error.empty()) {
+            message(L"This Word document could not be opened:\n\n" + p.wstring() + L"\n\n" + word.error, MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        d.text = std::move(word.text);
+    } else d = decode(*bytes);
     if (d.text.find(L'\0') != d.text.npos) {
         message(L"This does not look like a text file:\n\n" + p.wstring(), MB_OK | MB_ICONWARNING);
         return false;
@@ -437,11 +470,18 @@ bool App::open(const fs::path& given) {
     Tab& c = tab();
     if (!c.path.empty() || SendMessageW(c.edit, EM_GETMODIFY, 0, 0) || !getText(c.edit).empty()) newTab();
     Tab& t = tab();
-    t.path = p;
-    t.name = p.filename().wstring();
+    if (isWord(p)) {
+        // A new document made from the old one, which is never written to.
+        t.source = p;
+        t.name = p.stem().wstring() + L" (from Word)";
+        t.media = unpack(word.pictures);
+    } else {
+        t.path = p;
+        t.name = p.filename().wstring();
+        t.stamp = stampOf(p);
+    }
     t.encoding = d.encoding;
     t.ending = d.ending;
-    t.stamp = stampOf(p);
     setSel(t.edit, 0, LONG_MAX);
     insertText(t.edit, d.text);
     SendMessageW(t.edit, EM_EMPTYUNDOBUFFER, 0, 0);
@@ -457,7 +497,44 @@ bool App::open(const fs::path& given) {
     return true;
 }
 
+// Copies the pictures of a converted document into `dir`\images. Nothing there
+// is overwritten: a picture whose name is taken gets another.
+bool App::keepPictures(Tab& t, const fs::path& dir) {
+    std::error_code ec;
+    std::wstring text = getText(t.edit);
+    const std::wstring before = text;
+    for (fs::directory_iterator it(t.media / L"images", ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path from = it->path();
+        const std::wstring link = pathToLink(L"images/" + from.filename().wstring());
+        auto bytes = readFile(from);
+        if (!bytes || text.find(link) == text.npos) continue;
+        std::error_code e2;
+        fs::path to = dir / L"images" / from.filename();
+        for (int n = 2; fs::exists(to, e2) && readFile(to) != bytes; n++) to = dir / L"images" / (from.stem().wstring() + L"-" + std::to_wstring(n) + from.extension().wstring());
+        fs::create_directories(dir / L"images", e2);
+        DWORD e = fs::exists(to, e2) ? 0 : writeFile(to, *bytes);
+        if (e) {
+            message(L"A picture could not be saved:\n\n" + to.wstring() + L"\n\n" + errorText(e), MB_OK | MB_ICONERROR);
+            return false;
+        }
+        size_t count = 0;
+        if (to.filename() != from.filename()) text = edit::replaceAll(text, {link, true}, pathToLink(L"images/" + to.filename().wstring()), count);
+    }
+    if (text != before) {
+        auto s = getSel(t.edit);
+        setSel(t.edit, 0, LONG_MAX);
+        insertText(t.edit, text);
+        setSel(t.edit, s.a, s.b);
+    }
+    return true;
+}
+
 bool App::saveTo(Tab& t, const fs::path& p) {
+    if (isWord(p)) {
+        message(L"CppMark can open Word documents but not write them. Save it with a name that ends in .md instead.", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    if (!t.media.empty() && !keepPictures(t, p.parent_path())) return false;
     std::wstring text = getText(t.edit);
     bool lossy = false;
     std::string bytes = encode(text, t.encoding, t.ending, &lossy);
@@ -472,6 +549,8 @@ bool App::saveTo(Tab& t, const fs::path& p) {
         return false;
     }
     const bool moved = lower(t.path.wstring()) != lower(p.wstring());
+    t.source.clear();
+    t.dropMedia();
     t.path = p;
     t.name = p.filename().wstring();
     t.stamp = stampOf(p);
@@ -504,7 +583,7 @@ bool App::save(size_t i, bool as) {
     }
     if (testing) return false;
     if (i != current) select(i);
-    std::wstring name = t.path.empty() ? L"" : t.path.filename().wstring();
+    std::wstring name = !t.path.empty() ? t.path.filename().wstring() : t.source.stem().wstring();
     if (name.empty() && !heads.empty())
         for (wchar_t c : heads[0].text.substr(0, 60))
             if (c >= 32 && !wcschr(L"\\/:*?\"<>|", c)) name += c;
@@ -611,8 +690,9 @@ fs::path App::resolve(const std::wstring& url) const {
     // Never touch the network for a picture: that could reveal who is reading.
     if (s.empty() || isNetworkPath(s) || (s.find(L':') != s.npos && s.find(L':') != 1)) return {};
     const Tab& t = *docs[current];
-    if (p.is_relative() && t.path.empty()) return {};
-    return (p.is_absolute() ? p : t.path.parent_path() / p).lexically_normal();
+    const fs::path base = t.path.empty() ? t.media : t.path.parent_path();
+    if (p.is_relative() && base.empty()) return {};
+    return (p.is_absolute() ? p : base / p).lexically_normal();
 }
 
 void App::renderPreview() {
@@ -699,7 +779,7 @@ void App::fillSide() {
     if (!settings.sidebar) return;
     int mode = settings.sidebarFiles;
     if (mode) {
-        std::wstring dir = settings.folder.empty() ? tab().path.parent_path().wstring() : settings.folder;
+        std::wstring dir = !settings.folder.empty() ? settings.folder : (tab().path.empty() ? tab().source : tab().path).parent_path().wstring();
         if (treeMode == mode && treeFolder == dir) return;
         treeFolder = dir;
     } else {
@@ -897,7 +977,7 @@ md::Doc App::exportDoc(const fs::path& target) {
     return d;
 }
 std::wstring App::exportHtml(const fs::path& target) {
-    std::wstring page = md::htmlPage(tab().path.empty() ? L"Untitled" : tab().path.stem().wstring(), md::html(exportDoc(target.parent_path())));
+    std::wstring page = md::htmlPage(tab().stem(), md::html(exportDoc(target.parent_path())));
     DWORD e = writeFile(target, toUtf8(page));
     return e ? L"The document could not be exported.\n\n" + errorText(e) : L"";
 }
@@ -907,7 +987,7 @@ std::wstring App::exportPdf(const fs::path& target) {
     std::wstring head = L"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src file: data: http: https:; style-src 'unsafe-inline'\">\n";
     std::wstring css = L"@page{size:A4;margin:20mm}*{print-color-adjust:exact}body{font-size:11pt;max-width:none;margin:0;padding:0;overflow-wrap:break-word}"
                        L"pre{white-space:pre-wrap}h1,h2,h3,h4,h5,h6{break-after:avoid}tr,img,blockquote{break-inside:avoid}\n";
-    std::wstring page = md::htmlPage(tab().path.empty() ? L"Untitled" : tab().path.stem().wstring(), md::html(exportDoc({})), head, css);
+    std::wstring page = md::htmlPage(tab().stem(), md::html(exportDoc({})), head, css);
     std::wstring e = htmlToPdf(page, target);
     SetCursor(old);
     return e;
@@ -938,7 +1018,7 @@ void App::command(int id) {
     auto block = [&](const std::wstring& s, size_t caret) { apply(edit::insertBlock(text, sel, s, caret)); };
     auto alert = [&](const wchar_t* k) { std::wstring s = std::wstring(L"> [!") + k + L"]\n> "; block(s, s.size()); };
     auto report = [&](const std::wstring& e) { if (!e.empty()) message(e, MB_OK | MB_ICONWARNING); };
-    auto name = [&] { return t.path.empty() ? std::wstring(L"Untitled") : t.path.stem().wstring(); };
+    auto name = [&] { return t.stem(); };
     auto view = [&](bool& flag) { flag = !flag, layout(), later(), SetTimer(hwnd, TIMER_SLOW, 10, nullptr); };
 
     switch (id) {
@@ -976,7 +1056,13 @@ void App::command(int id) {
             }
             break;
         case CMD_EXPORT_PDF: if (auto p = pickSave(name(), L"PDF\0*.pdf\0", L"pdf"); !p.empty()) report(exportPdf(p)); break;
-        case CMD_EXPORT_HTML: if (auto p = pickSave(name(), L"HTML\0*.html;*.htm\0", L"html"); !p.empty()) report(exportHtml(p)); break;
+        case CMD_EXPORT_HTML:
+            if (!t.media.empty()) {
+                // The page would point at pictures that are about to go.
+                message(L"Save the document first, so that its pictures can be kept beside it.");
+                if (!save(current, true)) break;
+            }
+            if (auto p = pickSave(name(), L"HTML\0*.html;*.htm\0", L"html"); !p.empty()) report(exportHtml(p)); break;
         case CMD_EXPORT_TEXT:
             if (auto p = pickSave(name(), L"Text\0*.txt\0", L"txt"); !p.empty())
                 if (DWORD e = writeFile(p, encode(md::plain(md::parse(text)), Encoding::Utf8, t.ending))) report(L"The document could not be exported.\n\n" + errorText(e));

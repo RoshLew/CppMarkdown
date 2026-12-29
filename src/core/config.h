@@ -46,7 +46,8 @@ struct Settings {
 // %APPDATA%\CppMark, or %CPPMARK_CONFIG_DIR% (used by the self-test).
 fs::path configDir();
 void remember(std::vector<fs::path>& list, const fs::path& p);
-bool isDocument(const fs::path& p);
+bool isDocument(const fs::path& p);  // something that can be opened
+bool isWord(const fs::path& p);
 std::vector<fs::path> documents(const fs::path& root, size_t limit);
 // Higher is better; nothing when the letters do not appear in order.
 std::optional<int> fuzzy(std::wstring_view query, std::wstring_view name);

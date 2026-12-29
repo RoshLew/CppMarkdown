@@ -6,6 +6,7 @@ Markdown viewer/editor win32 app using C++
 - Live editor that styles Markdown as you type, with an optional side-by-side preview
 - CommonMark plus tables, task lists, footnotes, alerts, highlights, maths (shown as source text) and `[TOC]`
 - Tabs, file and outline sidebars, find and replace, focus mode
+- Opens Word documents (`.docx`) as Markdown, with their pictures; the Word file itself is never changed
 - Export to PDF (needs Microsoft Edge), HTML and plain text
 - Built-in and custom themes: **Themes > Open Themes Folder**
 
