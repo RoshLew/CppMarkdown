@@ -60,6 +60,8 @@ struct Heading {
     std::wstring text, slug;
 };
 std::vector<Heading> outline(const Doc& d);
+// Whether a paragraph is "[TOC]", which stands for the table of contents.
+bool isToc(const Doc& d, const Block& b);
 
 // ---- Editor styling -------------------------------------------------------
 

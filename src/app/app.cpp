@@ -68,7 +68,7 @@ bool App::create(int show) {
     newTab();
     applyTheme();
     if (settings.onTop) SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    ShowWindow(hwnd, settings.maximized && show == SW_SHOWDEFAULT ? SW_SHOWMAXIMIZED : show);
+    ShowWindow(hwnd, settings.maximized && (show == SW_SHOWDEFAULT || show == SW_SHOWNORMAL) ? SW_SHOWMAXIMIZED : show);
     layout();
     refresh();
     refreshSlow();
@@ -471,9 +471,12 @@ bool App::saveTo(Tab& t, const fs::path& p) {
         message(L"The document could not be saved:\n\n" + p.wstring() + L"\n\n" + errorText(e), MB_OK | MB_ICONERROR);
         return false;
     }
+    const bool moved = lower(t.path.wstring()) != lower(p.wstring());
     t.path = p;
     t.name = p.filename().wstring();
     t.stamp = stampOf(p);
+    // The file list may now be missing a file.
+    if (moved && settings.sidebarFiles) treeMode = -1, fillSide();
     SendMessageW(t.edit, EM_SETMODIFY, FALSE, 0);
     remember(settings.recentFiles, p);
     rebuildMenu();
@@ -1076,6 +1079,7 @@ void App::command(int id) {
             settings.sidebar = true;
             settings.sidebarFiles = id == CMD_FILES;
             layout();
+            treeMode = -1;  // choosing it again reads the folder again
             fillSide();
             break;
         case CMD_ZOOM_IN: setZoom(settings.zoom + 10); break;
@@ -1333,7 +1337,8 @@ LRESULT App::onMessage(UINT m, WPARAM w, LPARAM l) {
         case WM_CLOSE:
             for (size_t i = 0; i < docs.size(); i++)
                 if (!confirmClose(i)) return 0;
-            if (m == WM_QUERYENDSESSION) return TRUE;
+            // Windows may end the program without closing its window.
+            if (m == WM_QUERYENDSESSION) return saveSettings(), TRUE;
             closing = true;
             saveSettings();
             DestroyWindow(hwnd);

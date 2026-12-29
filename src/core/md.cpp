@@ -436,7 +436,13 @@ struct Parser {
         auto s = str(trim(l));
         size_t e = s.find(L"]:");
         if (!s.starts_with(L"[") || s.starts_with(L"[^") || e == s.npos || e < 2) return false;
+        // "[a](b) and [c]: d" is text: a name holds no brackets of its own.
+        for (size_t i = 1; i < e; i++) {
+            if (s[i] == L'\\') i++;
+            else if (s[i] == L'[' || s[i] == L']') return false;
+        }
         std::wstring name = key(s.substr(1, e - 1));
+        if (name.empty()) return false;
         std::wstring rest(s.substr(e + 2));
         size_t p = 0;
         Ref r;

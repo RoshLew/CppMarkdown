@@ -226,6 +226,15 @@ void previewing(const fs::path& dir, const fs::path& shots) {
     app.command(CMD_OUTLINE);
     settle();
     check(TreeView_GetCount(app.side) == 1, "outline");
+    app.command(CMD_FILES);
+    const auto listed = TreeView_GetCount(app.side);
+    check(app.saveTo(app.tab(), dir / L"new.md") && TreeView_GetCount(app.side) == listed + 1, "a new file appears in the file list");
+    app.saveTo(app.tab(), f);
+    fs::remove(dir / L"new.md");
+    app.command(CMD_FILES);
+    check(TreeView_GetCount(app.side) == listed, "choosing Files reads the folder again");
+    app.command(CMD_OUTLINE);
+    settle();
     app.openLink(L"https://example.org/x");
     check(app.lastMessage == L"https://example.org/x", "web links go to the browser");
 

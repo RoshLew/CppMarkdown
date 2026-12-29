@@ -56,6 +56,14 @@ std::vector<Heading> outline(const Doc& d) {
     return out;
 }
 
+bool isToc(const Doc& d, const Block& b) {
+    if (b.kind != BK::Para || b.text.size() != 1) return false;
+    auto t = std::wstring_view(d.src).substr(b.text[0].a, b.text[0].b - b.text[0].a);
+    while (!t.empty() && iswspace(t.front())) t.remove_prefix(1);
+    while (!t.empty() && iswspace(t.back())) t.remove_suffix(1);
+    return lower(t) == L"[toc]";
+}
+
 namespace {
 struct Html {
     const Doc& d;
@@ -108,7 +116,7 @@ struct Html {
         }
     }
     bool toc(const Block& b) {
-        if (b.text.size() != 1 || lower(std::wstring_view(d.src).substr(b.text[0].a, b.text[0].b - b.text[0].a)) != L"[toc]") return false;
+        if (!isToc(d, b)) return false;
         o += L"<ul class=\"toc\">\n";
         for (auto& h : heads) o += L"<li class=\"toc" + std::to_wstring(h.level) + L"\"><a href=\"#" + escapeHtml(h.slug) + L"\">" + escapeHtml(h.text) + L"</a></li>\n";
         o += L"</ul>\n";

@@ -216,7 +216,7 @@ struct Rtf {
             int after = c.tight ? t.spacing / 4 : t.spacing + 40;
             switch (b.kind) {
                 case BK::Para:
-                    if (b.text.size() == 1 && lower(std::wstring_view(d.src).substr(b.text[0].a, b.text[0].b - b.text[0].a)) == L"[toc]") {
+                    if (isToc(d, b)) {
                         for (auto& h : heads) {
                             Ctx in{c.indent + (h.level - 1) * 300, t.link};
                             open(in, 0, 20);

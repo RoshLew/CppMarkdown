@@ -67,6 +67,10 @@ static void htmlTests() {
     EQ(H(L"&amp; &copy; &#65; & <b> 1 < 2"), L"<p>&amp; \xA9 A &amp; <b> 1 &lt; 2</p>\n");
     EQ(H(L"$x^2$ costs $5 and $6"), L"<p><span class=\"math\">x^2</span> costs $5 and $6</p>\n");
     EQ(H(L"[a](x?b=1&amp;c=2 \"R&amp;D\")"), L"<p><a href=\"x?b=1&amp;c=2\" title=\"R&amp;D\">a</a></p>\n");
+    // Text that only looks like a link definition must not disappear.
+    EQ(H(L"[a](u) and [b]: ok"), L"<p><a href=\"u\">a</a> and [b]: ok</p>\n");
+    EQ(H(L"[ ]: ok"), L"<p>[ ]: ok</p>\n");
+    EQ(H(L"[a\\]b]\n\n[a\\]b]: u"), L"<p><a href=\"u\">a]b</a></p>\n");
     EQ(H(L"[a](x?b=1&c=2)"), L"<p><a href=\"x?b=1&amp;c=2\">a</a></p>\n");
 }
 
@@ -97,6 +101,7 @@ static void blockTests() {
     // Footnotes are written last, but their headings keep their own names.
     EQ(H(L"[^1]: # In\n\n# Out"), L"<h1 id=\"out\">Out</h1>\n<hr />\n<ol class=\"footnotes\">\n<li id=\"fn-1\"><h1 id=\"in\">In</h1>\n</li>\n</ol>\n");
     EQ(H(L"[TOC]\n\n# A\n## A"), L"<ul class=\"toc\">\n<li class=\"toc1\"><a href=\"#a\">A</a></li>\n<li class=\"toc2\"><a href=\"#a-1\">A</a></li>\n</ul>\n<h1 id=\"a\">A</h1>\n<h2 id=\"a-1\">A</h2>\n");
+    EQ(H(L" [toc] \n\n# A"), L"<ul class=\"toc\">\n<li class=\"toc1\"><a href=\"#a\">A</a></li>\n</ul>\n<h1 id=\"a\">A</h1>\n");
     EQ(md::plain(md::parse(L"# T\n\n- **a**\n- [ ] [b](c)\n\n| x | y |\n|---|---|\n| 1 | 2 |")), L"T\n\n- a\n- [ ] b\n\nx\ty\n1\t2\n");
     EQ(md::countWords(L"don't stop - 3 well-known \x4E2D\x6587"), (size_t)6);
     EQ(md::linkAt(md::parse(L"- a [b](c)"), 5), L"c");
@@ -199,6 +204,7 @@ static void fileTests() {
     fs::remove(p);
     EQ(percentDecode(L"a%20b%C3%A9%zz"), L"a b\xE9%zz");
     OK(isNetworkPath(L"//s/x") && isNetworkPath(L"\\\\s\\x") && isNetworkPath(L"/\\s/x") && isNetworkPath(L"\\/s/x"));
+    OK(isNetworkPath(L"\\??\\UNC\\s\\x") && isNetworkPath(L"/??/UNC/s/x"));
     OK(!isNetworkPath(L"/x") && !isNetworkPath(L"C:\\x") && !isNetworkPath(L"images/x.png") && !isNetworkPath(L""));
     EQ(fileUrl(L"C:\\a b\\c#1.md"), L"file:///C:/a%20b/c%231.md");
 }

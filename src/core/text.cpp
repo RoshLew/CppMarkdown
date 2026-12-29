@@ -179,7 +179,9 @@ std::wstring percentDecode(std::wstring_view s) {
 bool isNetworkPath(std::wstring_view s) {
     // Either slash will do, in any mixture.
     auto slash = [](wchar_t c) { return c == L'/' || c == L'\\'; };
-    return s.size() > 1 && slash(s[0]) && slash(s[1]);
+    if (s.size() > 1 && slash(s[0]) && slash(s[1])) return true;
+    // "\??\UNC\server" is the system's own spelling of "\\server".
+    return s.size() > 3 && slash(s[0]) && s[1] == L'?' && s[2] == L'?' && slash(s[3]);
 }
 
 std::wstring pathToLink(std::wstring path) {
