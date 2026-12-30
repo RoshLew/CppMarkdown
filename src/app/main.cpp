@@ -18,7 +18,7 @@ using std::min;
 #pragma comment(lib, "shlwapi")
 #pragma comment(lib, "uxtheme")
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
+extern "C" int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
     HeapSetInformation(nullptr, HeapEnableTerminationOnCorruption, nullptr, 0);
     if (FAILED(OleInitialize(nullptr)) || !LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) return 1;
     INITCOMMONCONTROLSEX ic{sizeof ic, ICC_TAB_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES};

@@ -11,7 +11,7 @@ Markdown viewer/editor win32 app using C++
 - Built-in and custom themes: **Themes > Open Themes Folder**
 
 ## Build
-Needs Windows 10 or later and Visual Studio with the C++ workload (C++20).
+Needs Windows 10 or later and either Visual Studio with the C++ workload (C++20), or [MSYS2](https://www.msys2.org) with the UCRT64 GCC toolchain (`pacman -S mingw-w64-ucrt-x86_64-toolchain`). `build.cmd` uses Visual Studio if it finds it, otherwise GCC.
 
 - `build.cmd` makes the Release build, `bin\Release\CppMark.exe`
 - `build.cmd Debug` makes the Debug build

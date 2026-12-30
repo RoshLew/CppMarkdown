@@ -109,7 +109,7 @@ bool saveClipboardPicture(HWND owner, const fs::path& png) {
     auto b = c.open ? (HBITMAP)GetClipboardData(CF_BITMAP) : nullptr;
     if (!b) return false;
     Gdiplus::Bitmap bmp(b, nullptr);
-    return bmp.GetLastStatus() == Gdiplus::Ok && bmp.Save(png.c_str(), &PNG) == Gdiplus::Ok;
+    return bmp.GetLastStatus() == Gdiplus::Ok && bmp.Save(png.c_str(), &PNG, nullptr) == Gdiplus::Ok;
 }
 
 bool saveWindowPicture(HWND w, const fs::path& png) {
@@ -122,7 +122,7 @@ bool saveWindowPicture(HWND w, const fs::path& png) {
     SelectObject(dc, old);
     if (ok) {
         Gdiplus::Bitmap bmp(b, nullptr);
-        ok = bmp.Save(png.c_str(), &PNG) == Gdiplus::Ok;
+        ok = bmp.Save(png.c_str(), &PNG, nullptr) == Gdiplus::Ok;
     }
     DeleteObject(b);
     DeleteDC(dc);
@@ -172,7 +172,7 @@ const md::Picture* loadPicture(const fs::path& file, int maxTwips, double scale,
                 g.DrawImage(&src, 0, 0, pw, ph);
             }
             mem = SHCreateMemStream(nullptr, 0);
-            if (mem && dst.Save(mem, &PNG) == Gdiplus::Ok) {
+            if (mem && dst.Save(mem, &PNG, nullptr) == Gdiplus::Ok) {
                 STATSTG st{};
                 mem->Stat(&st, STATFLAG_NONAME);
                 std::string png((size_t)st.cbSize.QuadPart, 0);
@@ -203,7 +203,7 @@ bool convertMetafile(const std::string& bytes, const fs::path& png) {
             Gdiplus::Graphics g(&dst);
             g.Clear(Gdiplus::Color(255, 255, 255));
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            ok = g.DrawImage(&src, 0, 0, (int)dst.GetWidth(), (int)dst.GetHeight()) == Gdiplus::Ok && dst.Save(png.c_str(), &PNG) == Gdiplus::Ok;
+            ok = g.DrawImage(&src, 0, 0, (int)dst.GetWidth(), (int)dst.GetHeight()) == Gdiplus::Ok && dst.Save(png.c_str(), &PNG, nullptr) == Gdiplus::Ok;
         }
     }
     in->Release();

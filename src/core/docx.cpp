@@ -849,7 +849,7 @@ struct Converter {
 
     void collect(const Node& p, const Look& k) {
         line.clear();
-        all(p, k.style->mono && !k.heading ? CODE : 0, 0);
+        all(p, k.style->mono && !k.heading ? int(CODE) : 0, 0);
         // A field's own text does not run on; do not let a broken one hide the rest.
         while (!fields.empty() && !fields.back().shown) fields.pop_back();
     }
