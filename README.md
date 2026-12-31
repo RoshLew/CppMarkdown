@@ -1,6 +1,7 @@
 # CppMarkdown
 Markdown viewer/editor win32 app using C++ 
 - Project made with Claude
+- Download and run in Windows 11 > https://github.com/RoshLew/CppMarkdown/releases/download/Markdown/CppMark.exe
 
 ## Features
 - Live editor that styles Markdown as you type, with an optional side-by-side preview
