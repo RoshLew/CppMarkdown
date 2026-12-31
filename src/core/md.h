@@ -3,6 +3,7 @@
 #pragma once
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -103,6 +104,24 @@ struct Hit {
     std::wstring url; // empty for a task box
     size_t task;      // source offset of the task box
 };
+// How the rendered page corresponds to the source, for editing on the page.
+// Marks such as "**" have no place on it. Everything is in document order.
+enum class LeafKind { Text, Blank, Cell, Code, Solid };  // Solid: a rule or table of contents
+struct Leaf {                 // one stretch of text that is edited on its own
+    LeafKind kind;
+    size_t a;                 // a source offset inside its block
+    size_t row = 0, col = 0;  // of a table cell
+    int missing = 0;          // cells to add to a short row to reach this one
+    bool hollow = false;      // text needs a new line first
+};
+struct Seg {
+    size_t view, vlen, src, slen;  // of equal length, or to be taken as a whole
+    size_t leaf;
+};
+struct Chunk {                // a top-level block with the empty paragraphs before it
+    size_t rtf, view;
+    std::string pictures;     // what the RTF does not say about them
+};
 struct Rendered {
     std::string rtf;
     size_t length = 0;                          // characters in the control
@@ -110,10 +129,24 @@ struct Rendered {
     std::vector<Hit> hits;
     // Each picture replaces the space written at its position.
     std::vector<std::pair<size_t, const Picture*>> pictures;
+    // Only for editing:
+    std::wstring text;                          // the characters in the control
+    size_t head = 0;                            // length of the RTF before the first chunk
+    std::vector<Chunk> chunks;
+    std::vector<Leaf> leaves;
+    std::vector<Seg> map;
 };
 using PictureSource = std::function<const Picture*(const std::wstring& url, int maxWidthTwips)>;
 // `width` is the usable width in twips.
-Rendered rtf(const Doc& d, const Theme& t, int width, const PictureSource& pictures);
+// With `caret`, a source offset, the page is made for editing: empty paragraphs
+// and trailing spaces show, and the map is filled in.
+Rendered rtf(const Doc& d, const Theme& t, int width, const PictureSource& pictures, std::optional<size_t> caret = {});
+
+// Matches rendered text to the source it came from, src[a..b).
+struct Piece {
+    size_t vlen, src, slen;
+};
+std::vector<Piece> pieces(std::wstring_view src, size_t a, size_t b, std::wstring_view text, bool code);
 
 void rtfText(std::string& out, std::wstring_view s);
 

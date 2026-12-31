@@ -911,6 +911,31 @@ struct Parser {
 
 }  // namespace
 
+std::vector<Piece> pieces(std::wstring_view src, size_t a, size_t b, std::wstring_view text, bool code) {
+    if (text.size() == b - a) return {{text.size(), a, b - a}};
+    std::vector<Piece> out;
+    size_t p = a;
+    for (size_t i = 0; i < text.size();) {
+        Piece x{1, p, 1};
+        size_t e = 0;
+        std::wstring s;
+        if (!code && p < b && src[p] == L'&') s = Parser::Scanner::entity(src.substr(0, b), p, e);
+        if (!s.empty() && text.substr(i, s.size()) == s) x = {s.size(), p, e - p};
+        else if (!code && p + 1 < b && src[p] == L'\\' && src[p + 1] == text[i] && asciiPunct(text[i])) x.slen = 2;
+        else {
+            // Left out of code: a padding space, or the "\" of "\|" in a table.
+            while (p < b && src[p] != text[i] && !(src[p] == L'\n' && text[i] == L' ')) p++;
+            x.src = p;
+            if (p >= b) x.slen = 0;
+        }
+        i += x.vlen;
+        p = x.src + x.slen;
+        if (!out.empty() && x.vlen == x.slen && out.back().vlen == out.back().slen && out.back().src + out.back().slen == x.src) out.back().vlen += x.vlen, out.back().slen += x.slen;
+        else out.push_back(x);
+    }
+    return out;
+}
+
 Doc parse(std::wstring_view src) {
     Doc d;
     d.src = src;

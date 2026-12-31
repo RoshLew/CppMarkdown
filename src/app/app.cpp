@@ -113,6 +113,7 @@ void App::layout() {
     RECT r;
     GetClientRect(hwnd, &r);
     const bool chrome = !full;
+    setPaged(pageWanted());
     ShowWindow(status, chrome && settings.statusBar ? SW_SHOWNA : SW_HIDE);
     if (chrome && settings.statusBar) {
         SendMessageW(status, WM_SIZE, 0, 0);
@@ -136,15 +137,16 @@ void App::layout() {
     }
     int mid = r.right;
     splitter = {};
-    if (settings.split) {
+    if (paged) MoveWindow(preview, r.left, r.top, std::max<int>(r.right - r.left, 0), r.bottom - r.top, TRUE);
+    else if (settings.split) {
         mid = r.left + MulDiv(r.right - r.left, settings.splitPercent, 100);
         splitter = {mid, r.top, mid + px(5), r.bottom};
         MoveWindow(preview, splitter.right, r.top, std::max<int>(r.right - splitter.right, 0), r.bottom - r.top, TRUE);
     }
-    ShowWindow(preview, settings.split ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(preview, paged || settings.split ? SW_SHOWNA : SW_HIDE);
     for (size_t i = 0; i < docs.size(); i++) {
         if (i == current) MoveWindow(docs[i]->edit, r.left, r.top, std::max<int>(mid - r.left, 0), r.bottom - r.top, TRUE);
-        ShowWindow(docs[i]->edit, i == current ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(docs[i]->edit, i == current && !paged ? SW_SHOWNA : SW_HIDE);
     }
     InvalidateRect(hwnd, nullptr, TRUE);
 }
@@ -179,13 +181,16 @@ void App::rebuildMenu() {
 
 void App::checkMenu() {
     auto check = [&](int id, bool on) { CheckMenuItem(menu, id, on ? MF_CHECKED : MF_UNCHECKED); };
-    check(CMD_SOURCE, settings.sourceMode), check(CMD_SPLIT, settings.split), check(CMD_FOCUS, settings.focus), check(CMD_SIDEBAR, settings.sidebar);
+    check(CMD_VISUAL, paged), check(CMD_SOURCE, settings.sourceMode), check(CMD_SPLIT, settings.split && !paged), check(CMD_FOCUS, settings.focus && !paged), check(CMD_SIDEBAR, settings.sidebar);
     check(CMD_FILES, settings.sidebar && settings.sidebarFiles), check(CMD_OUTLINE, settings.sidebar && !settings.sidebarFiles), check(CMD_STATUS, settings.statusBar);
     check(CMD_ON_TOP, settings.onTop), check(CMD_THEME_SYSTEM, settings.theme == L"System");
     for (size_t i = 0; i < themeNames.size(); i++) check(CMD_THEME + (int)i, themeNames[i] == settings.theme);
     auto enable = [&](int id, bool on) { EnableMenuItem(menu, id, on ? MF_ENABLED : MF_GRAYED); };
     enable(CMD_UNDO, SendMessageW(tab().edit, EM_CANUNDO, 0, 0)), enable(CMD_REDO, SendMessageW(tab().edit, EM_CANREDO, 0, 0));
     enable(CMD_REVERT, !tab().path.empty());
+    enable(CMD_FOCUS, !paged);
+    const bool cell = paged && !tab().dirty && visual::inTable({tab().doc, rendered}, getSel(tab().edit).b);
+    for (int id : {CMD_ROW_BELOW, CMD_COLUMN_RIGHT, CMD_DELETE_ROW, CMD_DELETE_COLUMN}) enable(id, cell);
 }
 
 void App::toggleFull() {
@@ -413,7 +418,7 @@ void App::select(size_t i) {
     current = i;
     TabCtrl_SetCurSel(tabs, (int)i);
     layout();
-    if (IsWindowVisible(hwnd)) SetFocus(tab().edit);
+    if (IsWindowVisible(hwnd)) SetFocus(active());
     syncedAt = {-1, -1};
     checkDisk();
     refresh();
@@ -480,6 +485,7 @@ bool App::open(const fs::path& given) {
         t.name = p.filename().wstring();
         t.stamp = stampOf(p);
     }
+    t.noPage = false;
     t.encoding = d.encoding;
     t.ending = d.ending;
     setSel(t.edit, 0, LONG_MAX);
@@ -644,6 +650,7 @@ void App::refresh() {
     updating = false;
     Tab& t = tab();
     if (t.composing) return;
+    const bool changed = t.dirty;
     if (t.dirty) {
         std::wstring s = getText(t.edit);
         if (s.size() <= LIVE_LIMIT) t.doc = md::parse(s);
@@ -651,10 +658,17 @@ void App::refresh() {
         t.dirty = false;
         SetTimer(hwnd, TIMER_SLOW, s.size() > 100'000 ? 500 : 120, nullptr);
     }
+    if (pageWanted() != paged) layout();
     auto sel = getSel(t.edit);
     size_t caret = std::min(sel.b, t.doc.src.size());
     size_t line = std::count(t.doc.src.begin(), t.doc.src.begin() + caret, L'\n');
-    restyle(t.edit, {theme, settings.sourceMode, settings.focus}, t.doc, line, t.cache);
+    // Behind a page the source is plain: marks that are hidden in it would push
+    // its selection about. Once is enough, and more would break up Undo.
+    if (!paged || t.cache.empty()) restyle(t.edit, {theme, settings.sourceMode || paged, settings.focus && !paged}, t.doc, line, t.cache);
+    if (paged) {
+        if (changed || renderedFor != &t) renderPreview();
+        if (paged && !(synced == getSel(t.edit))) place(true);
+    }
     titles();
     statusText();
 }
@@ -669,7 +683,7 @@ void App::statusText() {
     std::wstring first = L" " + std::to_wstring(words) + L" words, " + std::to_wstring(s.size()) + L" characters";
     if (sel.b > sel.a) first += L"  (" + std::to_wstring(md::countWords(s.substr(sel.a, std::min(sel.b, s.size()) - sel.a))) + L" words selected)";
     if (s.size() > LIVE_LIMIT) first += L"  - too long for live preview";
-    std::wstring parts[] = {first, L"Ln " + std::to_wstring(line + 1) + L", Col " + std::to_wstring(col + 1), label(t.encoding), label(t.ending), settings.sourceMode ? L"Source" : L"Live"};
+    std::wstring parts[] = {first, L"Ln " + std::to_wstring(line + 1) + L", Col " + std::to_wstring(col + 1), label(t.encoding), label(t.ending), paged ? L"WYSIWYG" : settings.sourceMode ? L"Source" : L"Live"};
     for (size_t i = 0; i < std::size(parts); i++) SendMessageW(status, SB_SETTEXTW, i, (LPARAM)parts[i].c_str());
 }
 
@@ -696,18 +710,37 @@ fs::path App::resolve(const std::wstring& url) const {
 }
 
 void App::renderPreview() {
-    if (!settings.split) return;
+    if (!paged && !settings.split) return;
     RECT r;
     GetClientRect(preview, &r);
     double scale = dpi / 1440.0 * settings.zoom / 100;  // pixels in a twip
     int width = std::max(int((r.right - 2 * px(20)) / scale) - 60, 1500);
     forgetPictures();
-    const Tab& t = tab();
-    if (t.doc.src.size() > LIVE_LIMIT) rendered = {"{\\rtf1 This document is too long to preview.}", 0, {}, {}, {}};
-    else rendered = md::rtf(t.doc, theme, width, [&](const std::wstring& url, int most) -> const md::Picture* {
+    Tab& t = tab();
+    auto picture = [&](const std::wstring& url, int most) -> const md::Picture* {
         fs::path p = resolve(url);
         return p.empty() ? nullptr : loadPicture(p, most, scale, theme.background);
-    });
+    };
+    if (paged) {
+        const bool other = renderedFor != &t;
+        auto next = md::rtf(t.doc, theme, width, picture, getSel(t.edit).b);
+        if (other) previewExact = false;
+        const bool replaced = stream(next);
+        rendered = std::move(next);
+        renderedFor = &t;
+        if (!previewExact) {
+            // Never edit on a page that does not agree with the source.
+            t.noPage = true;
+            layout();
+            later();
+            return;
+        }
+        if (replaced) place(false);
+        return;
+    }
+    renderedFor = &t;
+    if (t.doc.src.size() > LIVE_LIMIT) rendered = {"{\\rtf1 This document is too long to preview.}", 0, {}, {}, {}};
+    else rendered = md::rtf(t.doc, theme, width, picture);
     POINT at{};
     SendMessageW(preview, EM_GETSCROLLPOS, 0, (LPARAM)&at);
     SendMessageW(preview, WM_SETREDRAW, FALSE, 0);
@@ -724,10 +757,296 @@ void App::renderPreview() {
     RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
 }
 
+// ---- Editing on the page ----------------------------------------------------
+
+bool App::pageWanted() {
+    const Tab& t = tab();
+    const std::wstring x = lower(t.path.extension().wstring());
+    // Settings and other plain text are not Markdown.
+    const bool markdown = t.path.empty() || x == L".md" || x == L".markdown" || x == L".mdown" || x == L".mkd";
+    return settings.visual && !settings.sourceMode && markdown && !t.noPage && t.doc.src.size() <= PAGE_LIMIT;
+}
+
+void App::setPaged(bool on) {
+    if (on == paged) return;
+    paged = on;
+    rendered = {};
+    renderedFor = nullptr;
+    previewExact = false;
+    ink = {};
+    SendMessageW(preview, EM_SETREADONLY, !on, 0);
+    SendMessageW(preview, EM_SETEVENTMASK, 0, on ? ENM_SELCHANGE : 0);
+    // The source is styled in one mode and plain in the other.
+    for (auto& t : docs) t->cache.clear();
+    if (IsWindowVisible(hwnd) && (GetFocus() == preview || GetFocus() == tab().edit)) PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    later();
+    SetTimer(hwnd, TIMER_SLOW, 10, nullptr);
+}
+
+// Shows `next` by replacing only the blocks that differ from what is there.
+// Returns whether anything was replaced.
+bool App::stream(const md::Rendered& next) {
+    const auto& old = rendered;
+    const size_t n = old.chunks.size(), m = next.chunks.size();
+    auto part = [](const md::Rendered& r, size_t i) {
+        size_t a = r.head + r.chunks[i].rtf, b = i + 1 < r.chunks.size() ? r.head + r.chunks[i + 1].rtf : r.rtf.size();
+        return std::string_view(r.rtf).substr(a, b - a);
+    };
+    auto same = [&](size_t i, size_t j) { return part(old, i) == part(next, j) && old.chunks[i].pictures == next.chunks[j].pictures; };
+    // The control may drop the last paragraph break.
+    auto exact = [&] {
+        std::wstring s = getText(preview, true);
+        return s == next.text || s + L"\n" == next.text;
+    };
+    size_t first = 0, tail = 0;
+    bool partly = previewExact && n && m && old.rtf.substr(0, old.head) == next.rtf.substr(0, next.head);
+    if (partly) {
+        while (first < std::min(n, m) && same(first, first)) first++;
+        while (tail < std::min(n, m) - first && same(n - 1 - tail, m - 1 - tail)) tail++;
+        if (first == n && first == m) return false;
+        partly = tail > 0;  // the control's own last paragraph is left alone
+    }
+    POINT at{};
+    SendMessageW(preview, EM_GETSCROLLPOS, 0, (LPARAM)&at);
+    if (renderedFor != &tab()) at = {};
+    const LRESULT mask = SendMessageW(preview, EM_SETEVENTMASK, 0, 0);
+    SendMessageW(preview, WM_SETREDRAW, FALSE, 0);
+    if (partly) {
+        const size_t a = old.chunks[first].view, b = old.chunks[n - tail].view;
+        const size_t x = next.head + next.chunks[first].rtf, y = next.head + next.chunks[m - tail].rtf;
+        setSel(preview, a, b);
+        if (x < y) streamRtf(preview, next.rtf.substr(0, next.head) + next.rtf.substr(x, y - x) + "}", true);
+        else SendMessageW(preview, EM_REPLACESEL, FALSE, (LPARAM)L"");
+        insertPictures(preview, next, a, next.chunks[m - tail].view);
+        partly = exact();
+    }
+    previewExact = partly;
+    if (!partly) {
+        streamRtf(preview, next.rtf, false);
+        insertPictures(preview, next);
+        previewExact = exact();
+    }
+    SendMessageW(preview, EM_SETSCROLLPOS, 0, (LPARAM)&at);
+    SendMessageW(preview, WM_SETREDRAW, TRUE, 0);
+    SendMessageW(preview, EM_SETEVENTMASK, 0, mask);
+    InvalidateRect(preview, nullptr, FALSE);
+    return true;
+}
+
+// Puts the page's selection where the source's is.
+void App::place(bool scroll) {
+    synced = getSel(tab().edit);
+    size_t a = visual::toView(rendered, synced.a), b = synced.a == synced.b ? a : std::max(a, visual::toView(rendered, synced.b));
+    const LRESULT mask = SendMessageW(preview, EM_SETEVENTMASK, 0, 0);
+    setSel(preview, a, b);
+    if (scroll) SendMessageW(preview, EM_SCROLLCARET, 0, 0);
+    SendMessageW(preview, EM_SETEVENTMASK, 0, mask);
+    placed = getSel(preview);
+}
+
+// The user moved the caret or selected something on the page.
+void App::pageMoved() {
+    auto s = getSel(preview);
+    if (s == placed || !previewExact || tab().dirty) return;
+    placed = s;
+    ink = {};
+    setSel(tab().edit, 0, 0);
+    auto at = visual::toSource(rendered, s, tab().doc.src.size());
+    setSel(tab().edit, at.a, at.b);
+    synced = getSel(tab().edit);
+    statusText();
+}
+
+void App::change(const visual::State& s) {
+    Tab& t = tab();
+    const std::wstring& was = t.doc.src;
+    if (s.text != was) {
+        size_t a = 0, tail = 0;
+        const size_t most = std::min(was.size(), s.text.size()), more = s.text.size() - was.size();
+        while (a < most && was[a] == s.text[a]) a++;
+        // Of the same letters in a row, the one before the caret is new.
+        if (s.text.size() > was.size() && s.sel.b >= more && s.sel.b - more < a) a = s.sel.b - more;
+        while (tail < most - a && was[was.size() - 1 - tail] == s.text[s.text.size() - 1 - tail]) tail++;
+        const std::wstring in = s.text.substr(a, s.text.size() - tail - a);
+        const auto sel = getSel(t.edit);
+        // Typed as if in the source, so that Undo takes back whole words.
+        if (in.size() == 1 && in[0] >= 32 && a + tail == was.size() && sel.a == a && sel.b == a) SendMessageW(t.edit, WM_CHAR, in[0], 1);
+        else {
+            // Up to the very end, or the control keeps a line break there.
+            setSel(t.edit, a, tail ? was.size() - tail : LONG_MAX);
+            insertText(t.edit, in);
+        }
+        t.dirty = true;
+    }
+    if (!(getSel(t.edit) == s.sel)) setSel(t.edit, s.sel.a, s.sel.b);
+    ink = s.ink;
+    refresh();
+    if (paged) place(true);
+}
+
+// Commands that mean something else on the page than in the source.
+bool App::pageCommand(int id) {
+    using namespace visual;
+    using enum md::IK;
+    auto style = [&](md::IK k) {
+        bool ok = true;
+        onSource([&](const Page& p, const State& s) {
+            auto o = visual::style(p, s, k);
+            ok = o.has_value();
+            return o.value_or(s);
+        });
+        if (!ok) MessageBeep(MB_OK);
+    };
+    auto put = [&](const std::wstring& text, size_t caret) { onSource([&](const Page& p, const State& s) { return block(p, s, text, caret); }); };
+    auto alert = [&](const wchar_t* k) {
+        std::wstring s = std::wstring(L"> [!") + k + L"]\n> ";
+        put(s, s.size());
+    };
+    auto makeList = [&](edit::Prefix k) { onSource([&](const Page& p, const State& s) { return list(p, s, k); }); };
+    auto change = [&](Table k) { onSource([&](const Page& p, const State& s) { return table(p, s, k); }); };
+    switch (id) {
+        case CMD_CUT:
+        case CMD_COPY: {
+            if (tab().dirty) refresh();
+            std::wstring s = copy({tab().doc, rendered}, getSel(tab().edit));
+            if (!s.empty() && setClipboard(hwnd, s, toUtf8(md::html(md::parse(s)))) && id == CMD_CUT) pageCommand(CMD_DELETE);
+            return true;
+        }
+        case CMD_DELETE: onSource([](const Page& p, const State& s) { return del(p, s, false); }); return true;
+        case CMD_SELECT_ALL: setSel(preview, 0, LONG_MAX), pageMoved(); return true;
+        case CMD_LINE_UP:
+        case CMD_LINE_DOWN: onSource([&](const Page& p, const State& s) { return visual::move(p, s, id == CMD_LINE_UP); }); return true;
+        case CMD_H0: case CMD_H1: case CMD_H2: case CMD_H3: case CMD_H4: case CMD_H5: case CMD_H6:
+            onSource([&](const Page& p, const State& s) { return heading(p, s, id - CMD_H0); });
+            return true;
+        case CMD_LIST_BULLET: makeList(edit::Prefix::Bullet); return true;
+        case CMD_LIST_ORDERED: makeList(edit::Prefix::Ordered); return true;
+        case CMD_LIST_TASK: makeList(edit::Prefix::Task); return true;
+        case CMD_QUOTE: onSource([](const Page& p, const State& s) { return quote(p, s); }); return true;
+        case CMD_INDENT:
+        case CMD_OUTDENT: onSource([&](const Page& p, const State& s) { return visual::tab(p, s, id == CMD_OUTDENT); }); return true;
+        case CMD_CODE_BLOCK: put(L"```\n\n```", 4); return true;
+        case CMD_MATH_BLOCK: put(L"$$\n\n$$", 3); return true;
+        case CMD_TABLE: {
+            std::wstring s = askTable();
+            if (!s.empty()) put(s, 2);
+            return true;
+        }
+        case CMD_RULE: put(L"---", 3); return true;
+        case CMD_TOC: put(L"[TOC]", 5); return true;
+        case CMD_ALERT_NOTE: alert(L"NOTE"); return true;
+        case CMD_ALERT_TIP: alert(L"TIP"); return true;
+        case CMD_ALERT_IMPORTANT: alert(L"IMPORTANT"); return true;
+        case CMD_ALERT_WARNING: alert(L"WARNING"); return true;
+        case CMD_ALERT_CAUTION: alert(L"CAUTION"); return true;
+        case CMD_BOLD: style(Strong); return true;
+        case CMD_ITALIC: style(Em); return true;
+        case CMD_UNDERLINE: style(Under); return true;
+        case CMD_STRIKE: style(Strike); return true;
+        case CMD_CODE: style(Code); return true;
+        case CMD_HIGHLIGHT: style(Mark); return true;
+        case CMD_SUP: style(Sup); return true;
+        case CMD_SUB: style(Sub); return true;
+        case CMD_LINK: {
+            if (tab().dirty) refresh();
+            const std::wstring now = linkUrl({tab().doc, rendered}, getSel(tab().edit).b);
+            std::wstring u = ask(L"Hyperlink", L"Address:", now.empty() ? L"https://" : now);
+            if (!u.empty()) onSource([&](const Page& p, const State& s) { return link(p, s, u); });
+            return true;
+        }
+        case CMD_ROW_BELOW: change(Table::RowBelow); return true;
+        case CMD_COLUMN_RIGHT: change(Table::ColumnRight); return true;
+        case CMD_DELETE_ROW: change(Table::DeleteRow); return true;
+        case CMD_DELETE_COLUMN: change(Table::DeleteColumn); return true;
+        case CMD_FOCUS: return true;
+    }
+    return false;
+}
+
+std::wstring App::askTable() {
+    std::wstring s = ask(L"Insert Table", L"Rows and columns, for example 3 x 4:", L"3 x 3");
+    wchar_t* end = nullptr;
+    int rows = (int)wcstol(s.c_str(), &end, 10);
+    while (end && *end && !iswdigit(*end)) end++;
+    int cols = end ? _wtoi(end) : 0;
+    return rows > 0 && cols > 0 ? edit::newTable(std::min(rows, 200), std::min(cols, 40)) : L"";
+}
+
+LRESULT App::onPage(UINT m, WPARAM w, LPARAM l) {
+    const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
+    using visual::Page, visual::State;
+    auto typed = [&](std::wstring s) { onSource([&](const Page& p, const State& x) { return visual::type(p, x, s); }); };
+    switch (m) {
+        case WM_KEYDOWN:
+            half = 0;
+            if (w == VK_RETURN && !alt) return onSource([&](const Page& p, const State& s) { return ctrl ? visual::leave(p, s) : visual::enter(p, s, shift); }), 0;
+            if (w == VK_TAB && !ctrl && !alt) return onSource([&](const Page& p, const State& s) { return visual::tab(p, s, shift); }), 0;
+            if (w == VK_BACK && !alt) return onSource([&](const Page& p, const State& s) { return visual::backspace(p, s, ctrl); }), 0;
+            if (w == VK_DELETE && !shift) return onSource([&](const Page& p, const State& s) { return visual::del(p, s, ctrl); }), 0;
+            if (w == VK_INSERT) return 0;
+            if (w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN || w == VK_HOME || w == VK_END || w == VK_PRIOR || w == VK_NEXT) {
+                const auto from = getSel(preview);
+                LRESULT r = DefSubclassProc(preview, m, w, l);
+                auto s = getSel(preview);
+                if (s.a == s.b && !visual::onText(rendered, s.a)) {
+                    const int dir = w == VK_LEFT ? -2 : w == VK_UP || w == VK_PRIOR ? -1 : w == VK_HOME || w == VK_END ? 0 : 1;
+                    size_t to = visual::snap(rendered, s.a, dir);
+                    // Nothing further that way.
+                    if ((dir < 0 && to > from.a) || (dir > 0 && to < from.b)) to = from.a;
+                    setSel(preview, to, to);
+                }
+                pageMoved();
+                return r;
+            }
+            // The control's own formatting shortcuts would change only the page.
+            if (ctrl && !alt && w != VK_CONTROL && w != VK_SHIFT) return 0;
+            break;
+        case WM_CHAR:
+            if (w < 32 || w == 127) return 0;
+            if (w >= 0xD800 && w < 0xDC00) return half = (wchar_t)w, 0;
+            if (w >= 0xDC00 && w < 0xE000) {
+                if (half) typed({half, (wchar_t)w});
+                return half = 0, 0;
+            }
+            typed(std::wstring(1, (wchar_t)w));
+            return 0;
+        case WM_UNICHAR:
+            if (w == UNICODE_NOCHAR) return TRUE;
+            if (w >= 0x10000) typed({wchar_t(0xD800 + ((w - 0x10000) >> 10)), wchar_t(0xDC00 + ((w - 0x10000) & 0x3FF))});
+            else if (w >= 32) typed(std::wstring(1, (wchar_t)w));
+            return 0;
+        // Input methods compose in a window of their own and then send letters.
+        case WM_IME_STARTCOMPOSITION: case WM_IME_COMPOSITION: case WM_IME_ENDCOMPOSITION: case WM_IME_CHAR: return DefWindowProcW(preview, m, w, l);
+        case WM_PASTE: paste(); return 0;
+        case WM_COPY: command(CMD_COPY); return 0;
+        case WM_CUT: command(CMD_CUT); return 0;
+        case WM_CLEAR: command(CMD_DELETE); return 0;
+        case WM_UNDO: case EM_UNDO: command(CMD_UNDO); return 0;
+        case WM_CONTEXTMENU: {
+            POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            if (l == -1) {
+                SendMessageW(preview, EM_POSFROMCHAR, (WPARAM)&p, getSel(preview).b);
+                ClientToScreen(preview, &p);
+            }
+            checkMenu();
+            HMENU extra = nullptr;
+            if (!tab().dirty && visual::inTable({tab().doc, rendered}, getSel(tab().edit).b)) {
+                extra = CreatePopupMenu();
+                for (auto [id, text] : {std::pair{CMD_CUT, L"Cu&t"}, {CMD_COPY, L"&Copy"}, {CMD_PASTE, L"&Paste"}, {CMD_EXIT, L""}, {CMD_ROW_BELOW, L"Insert &Row Below"}, {CMD_COLUMN_RIGHT, L"Insert Column to the Ri&ght"}, {CMD_DELETE_ROW, L"&Delete Row"}, {CMD_DELETE_COLUMN, L"Delete C&olumn"}})
+                    AppendMenuW(extra, *text ? MF_STRING : MF_SEPARATOR, *text ? id : 0, text);
+            }
+            TrackPopupMenu(extra ? extra : GetSubMenu(menu, 1), TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, nullptr);
+            if (extra) DestroyMenu(extra);
+            return 0;
+        }
+    }
+    return -1;  // for the caller to go on with
+}
+
 // Puts the caret's block, or the top one when the caret is out of view, at the
 // same height in the preview as in the source.
 void App::syncPreview(bool force) {
-    if (!settings.split || !previewExact || rendered.sync.empty()) return;
+    if (paged || !settings.split || !previewExact || rendered.sync.empty()) return;
     HWND e = tab().edit;
     POINT scroll{}, p{}, q{};
     SendMessageW(e, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
@@ -819,6 +1138,7 @@ void App::fillSide() {
 
 void App::apply(const edit::Change& c) {
     HWND h = tab().edit;
+    ink = {};
     setSel(h, c.a, c.b);
     insertText(h, c.text);
     setSel(h, c.sel.a, c.sel.b);
@@ -832,7 +1152,15 @@ void App::go(size_t p) {
     SendMessageW(h, EM_SCROLLCARET, 0, 0);
     setSel(h, p, p);
     SendMessageW(h, EM_SCROLLCARET, 0, 0);
-    if (IsWindowVisible(hwnd)) SetFocus(h);
+    if (paged) {
+        refresh();
+        const LRESULT mask = SendMessageW(preview, EM_SETEVENTMASK, 0, 0);
+        setSel(preview, LONG_MAX, LONG_MAX);
+        SendMessageW(preview, EM_SCROLLCARET, 0, 0);
+        SendMessageW(preview, EM_SETEVENTMASK, 0, mask);
+        place(true);
+    }
+    if (IsWindowVisible(hwnd)) SetFocus(active());
 }
 
 void App::openLink(const std::wstring& url) {
@@ -881,6 +1209,7 @@ void App::insertPicture(const fs::path& file) {
         }
     }
     std::wstring s = L"![" + p.stem().wstring() + L"](" + pathToLink(p.lexically_relative(dir).wstring()) + L")";
+    if (paged) return onSource([&](const visual::Page& g, const visual::State& x) { return visual::type(g, x, s); });
     auto sel = getSel(t.edit);
     apply({sel.a, sel.b, s, {sel.a + s.size(), sel.a + s.size()}});
 }
@@ -889,7 +1218,9 @@ void App::paste() {
     HWND h = tab().edit;
     if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         std::wstring s = clipboardText(hwnd);
-        if (!s.empty()) insertText(h, s), SendMessageW(h, EM_SCROLLCARET, 0, 0);
+        if (s.empty()) return;
+        if (paged) return onSource([&](const visual::Page& g, const visual::State& x) { return visual::paste(g, x, s); });
+        insertText(h, s), SendMessageW(h, EM_SCROLLCARET, 0, 0);
     } else if (IsClipboardFormatAvailable(CF_HDROP)) {
         for (auto& f : clipboardFiles(hwnd))
             if (isPicture(f)) insertPicture(f);
@@ -1009,6 +1340,7 @@ void App::command(int id) {
         SetTimer(hwnd, TIMER_SLOW, 10, nullptr);
         return;
     }
+    if (paged && pageCommand(id)) return;
     const std::wstring text = getText(h);
     auto sel = getSel(h);
     sel.b = std::min(sel.b, text.size()), sel.a = std::min(sel.a, sel.b);
@@ -1122,12 +1454,8 @@ void App::command(int id) {
         case CMD_CODE_BLOCK: apply(edit::codeBlock(text, sel)); break;
         case CMD_MATH_BLOCK: block(L"$$\n\n$$", 3); break;
         case CMD_TABLE: {
-            std::wstring s = ask(L"Insert Table", L"Rows and columns, for example 3 x 4:", L"3 x 3");
-            wchar_t* end = nullptr;
-            int rows = (int)wcstol(s.c_str(), &end, 10);
-            while (end && *end && !iswdigit(*end)) end++;
-            int cols = end ? _wtoi(end) : 0;
-            if (rows > 0 && cols > 0) block(edit::newTable(std::min(rows, 200), std::min(cols, 40)), 2);
+            std::wstring s = askTable();
+            if (!s.empty()) block(s, 2);
             break;
         }
         case CMD_RULE: block(L"---", 3); break;
@@ -1156,7 +1484,17 @@ void App::command(int id) {
         case CMD_IMAGE: for (auto& p : pickOpen(true)) insertPicture(p); break;
 
         case CMD_SOURCE: view(settings.sourceMode); break;
-        case CMD_SPLIT: view(settings.split); break;
+        case CMD_VISUAL:
+            // From source mode it is meant to be switched on.
+            if (settings.sourceMode) settings.sourceMode = false, settings.visual = false;
+            t.noPage = false;
+            view(settings.visual);
+            break;
+        case CMD_SPLIT:
+            // Side by side is source and preview, so it ends WYSIWYG.
+            if (paged) settings.visual = settings.split = false;
+            view(settings.split);
+            break;
         case CMD_FOCUS: view(settings.focus); break;
         case CMD_SIDEBAR: view(settings.sidebar); break;
         case CMD_STATUS: view(settings.statusBar); break;
@@ -1187,7 +1525,7 @@ void App::command(int id) {
         }
         case CMD_TAB_NEXT: select((current + 1) % docs.size()); break;
         case CMD_TAB_PREV: select((current + docs.size() - 1) % docs.size()); break;
-        case CMD_ABOUT: message(L"CppMark 0.1.0\n\nA live-preview Markdown editor for Windows, written in C++ with the Win32 API."); break;
+        case CMD_ABOUT: message(L"CppMark 0.1.0\n\nA WYSIWYG Markdown editor for Windows, written in C++ with the Win32 API."); break;
     }
 }
 
@@ -1273,6 +1611,8 @@ LRESULT App::onEdit(Tab& t, UINT m, WPARAM w, LPARAM l) {
 }
 
 LRESULT App::onPreview(UINT m, WPARAM w, LPARAM l) {
+    if (paged)
+        if (LRESULT r = onPage(m, w, l); r != -1) return r;
     auto hit = [&](POINT p) -> const md::Hit* {
         if (!previewExact) return nullptr;
         POINTL q{p.x, p.y};
@@ -1291,19 +1631,32 @@ LRESULT App::onPreview(UINT m, WPARAM w, LPARAM l) {
             POINT p;
             GetCursorPos(&p);
             ScreenToClient(preview, &p);
-            if (LOWORD(l) == HTCLIENT && hit(p)) return SetCursor(LoadCursorW(nullptr, IDC_HAND)), TRUE;
+            if (auto* x = LOWORD(l) == HTCLIENT ? hit(p) : nullptr; x && (!paged || x->url.empty() || GetKeyState(VK_CONTROL) < 0)) return SetCursor(LoadCursorW(nullptr, IDC_HAND)), TRUE;
             break;
         }
+        case WM_LBUTTONDOWN:
+            // On the page a link is text to edit; with Ctrl it is followed.
+            if (paged && (w & MK_CONTROL)) {
+                if (auto* h = hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}); h && !h->url.empty()) openLink(std::wstring(h->url));
+                return 0;
+            }
+            break;
         case WM_LBUTTONUP: {
             LRESULT r = DefSubclassProc(preview, m, w, l);
             auto s = getSel(preview);
             if (s.a != s.b) return r;
+            if (paged && !visual::onText(rendered, s.a)) {
+                size_t to = visual::snap(rendered, s.a, 0);
+                setSel(preview, to, to);
+                pageMoved();
+            }
             POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             if (auto* h = hit(p)) {
                 // Copied: following a link can redraw the preview.
                 md::Hit x = *h;
-                if (!x.url.empty()) openLink(x.url);
-                else if (auto c = edit::toggleTask(getText(tab().edit), x.task)) {
+                if (!x.url.empty()) {
+                    if (!paged) openLink(x.url);
+                } else if (auto c = edit::toggleTask(getText(tab().edit), x.task)) {
                     c->sel = getSel(tab().edit);
                     apply(*c);
                 }
@@ -1334,7 +1687,7 @@ LRESULT App::onMessage(UINT m, WPARAM w, LPARAM l) {
             if (w == TIMER_SLOW) refresh(), refreshSlow();
             return 0;
         case WM_SIZE: layout(); return 0;
-        case WM_SETFOCUS: SetFocus(tab().edit); return 0;
+        case WM_SETFOCUS: SetFocus(active()); return 0;
         case WM_ACTIVATE:
             if (LOWORD(w) != WA_INACTIVE && !closing) checkDisk();
             break;
@@ -1351,6 +1704,7 @@ LRESULT App::onMessage(UINT m, WPARAM w, LPARAM l) {
             auto* n = (NMHDR*)l;
             if (n->hwndFrom == tabs && n->code == TCN_SELCHANGE) select(TabCtrl_GetCurSel(tabs));
             if (n->hwndFrom == tab().edit && n->code == EN_SELCHANGE) later();
+            if (n->hwndFrom == preview && n->code == EN_SELCHANGE && paged) pageMoved();
             if (n->hwndFrom == side && !filling) {
                 auto* v = (NMTREEVIEWW*)l;
                 if (n->code == TVN_ITEMEXPANDINGW && treeMode == 1 && v->action == TVE_EXPAND && !TreeView_GetChild(side, v->itemNew.hItem)) {

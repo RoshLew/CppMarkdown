@@ -108,7 +108,7 @@ struct Flag {
     const wchar_t* key;
     bool Settings::*field;
 };
-static const Flag FLAGS[] = {{L"sidebar", &Settings::sidebar}, {L"sidebar_files", &Settings::sidebarFiles}, {L"split", &Settings::split},
+static const Flag FLAGS[] = {{L"sidebar", &Settings::sidebar}, {L"sidebar_files", &Settings::sidebarFiles}, {L"visual", &Settings::visual}, {L"split", &Settings::split},
                              {L"status_bar", &Settings::statusBar}, {L"source_mode", &Settings::sourceMode}, {L"focus", &Settings::focus},
                              {L"always_on_top", &Settings::onTop}, {L"maximized", &Settings::maximized}};
 

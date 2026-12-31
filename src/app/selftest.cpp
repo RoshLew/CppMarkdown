@@ -134,6 +134,192 @@ void editing() {
     check(getText(ed()) == odd, "Unicode", getText(ed()));
 }
 
+// ---- Editing on the page ----
+
+void typeKeys(std::wstring_view s) {
+    for (wchar_t c : s) {
+        if (c == L'\n') SendMessageW(app.preview, WM_KEYDOWN, VK_RETURN, 0), SendMessageW(app.preview, WM_CHAR, L'\r', 0);
+        else if (c == L'\b') SendMessageW(app.preview, WM_KEYDOWN, VK_BACK, 0), SendMessageW(app.preview, WM_CHAR, L'\b', 0);
+        else SendMessageW(app.preview, WM_CHAR, c, 0);
+    }
+    settle();
+}
+void pageKey(WPARAM k, int times = 1) {
+    while (times--) SendMessageW(app.preview, WM_KEYDOWN, k, 0);
+    settle();
+}
+std::wstring shown() { return getText(app.preview, true); }
+void pageSelect(const std::wstring& what) {
+    size_t p = shown().find(what);
+    setSel(app.preview, p, p + what.size());
+    app.pageMoved();
+}
+// The page, drawn piece by piece, must be what drawing it afresh gives.
+void checkPage(const char* what) {
+    check(app.paged && app.previewExact, what);
+    const std::wstring now = shown();
+    auto fresh = md::rtf(app.tab().doc, app.theme, 9000, {}, getSel(ed()).b);
+    check(now.size() + 1 >= fresh.length || app.rendered.pictures.size(), what, now);
+}
+
+void page(const fs::path& dir, const fs::path& shots) {
+    app.command(CMD_VISUAL);
+    settle();
+    check(app.paged && IsWindowVisible(app.preview) && !IsWindowVisible(ed()), "the page takes the place of the source");
+    set(L"");
+    checkPage("empty page");
+    typeKeys(L"Hello");
+    check(getText(ed()) == L"Hello", "typing on the page", getText(ed()));
+    app.command(CMD_BOLD);
+    app.command(CMD_BOLD);
+    typeKeys(L" ");
+    app.command(CMD_BOLD);
+    typeKeys(L"big");
+    app.command(CMD_BOLD);
+    typeKeys(L" world\nNext");
+    check(getText(ed()) == L"Hello **big** world\n\nNext", "bold and a new paragraph", getText(ed()));
+    check(shown().starts_with(L"Hello big world\nNext\n"), "no marks on the page", shown());
+    check(formatAt(app.preview, 7).dwEffects & CFE_BOLD && !(formatAt(app.preview, 1).dwEffects & CFE_BOLD), "bold on the page");
+    checkPage("page after typing");
+    typeKeys(L"\b\b\b\b\b");
+    check(getText(ed()) == L"Hello **big** world", "Backspace joins paragraphs", getText(ed()));
+
+    set(L"one\n\ntwo");
+    SendMessageW(ed(), EM_EMPTYUNDOBUFFER, 0, 0);
+    setSel(app.preview, 3, 3);
+    app.pageMoved();
+    typeKeys(L"abc");
+    check(getText(ed()) == L"oneabc\n\ntwo", "typing at a chosen place", getText(ed()));
+    app.command(CMD_UNDO);
+    settle();
+    check(getText(ed()) == L"one\n\ntwo" && shown().starts_with(L"one\ntwo\n"), "one undo for one stretch of typing", getText(ed()));
+    app.command(CMD_REDO);
+    settle();
+    check(getText(ed()) == L"oneabc\n\ntwo", "redo on the page", getText(ed()));
+
+    set(L"# Head\n\n- first\n- second\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend");
+    checkPage("page with a table");
+    pageSelect(L"second");
+    typeKeys(L"2nd\n3rd");
+    check(getText(ed()).find(L"- first\n- 2nd\n- 3rd\n\n| a |") != std::wstring::npos, "typing over a selection, and a new item", getText(ed()));
+    checkPage("page after a list edit");
+    pageSelect(L"2\a");
+    setSel(app.preview, getSel(app.preview).a + 1, getSel(app.preview).a + 1);
+    app.pageMoved();
+    typeKeys(L"x");
+    check(getText(ed()).find(L"| 1 | 2x |") != std::wstring::npos, "typing in a table", getText(ed()));
+    pageKey(VK_TAB);
+    typeKeys(L"new");
+    check(getText(ed()).find(L"| 1 | 2x |\n| new |  |") != std::wstring::npos, "Tab adds a row", getText(ed()));
+    checkPage("page after a table edit");
+    app.command(CMD_DELETE_ROW);
+    settle();
+    check(getText(ed()).find(L"new") == std::wstring::npos, "delete a row", getText(ed()));
+
+    // The arrow keys go through everything and never get stuck.
+    set(SAMPLE);
+    setSel(app.preview, 0, 0);
+    app.pageMoved();
+    const size_t length = app.rendered.map.back().view + app.rendered.map.back().vlen;
+    size_t steps = 0, stops = 0;
+    for (size_t was = SIZE_MAX, now = getSel(app.preview).a; now != was && steps < 2000; steps++) {
+        stops += !visual::onText(app.rendered, now);
+        was = now;
+        SendMessageW(app.preview, WM_KEYDOWN, VK_RIGHT, 0);
+        now = getSel(app.preview).a;
+    }
+    check(getSel(app.preview).a == length && !stops, "Right goes to the end", std::to_wstring(getSel(app.preview).a) + L" of " + std::to_wstring(length) + L", " + std::to_wstring(stops) + L" bad stops");
+    for (size_t was = SIZE_MAX, now = getSel(app.preview).a; now != was; steps++) {
+        stops += !visual::onText(app.rendered, now);
+        was = now;
+        SendMessageW(app.preview, WM_KEYDOWN, VK_LEFT, 0);
+        now = getSel(app.preview).a;
+    }
+    check(getSel(app.preview).a == 0 && !stops, "Left goes back to the start", std::to_wstring(getSel(app.preview).a));
+    for (int i = 0; i < 60; i++) SendMessageW(app.preview, WM_KEYDOWN, VK_DOWN, 0);
+    settle();
+    check(getSel(ed()).b + 4 > getText(ed()).find(L"H~2~O"), "Down goes to the last line", std::to_wstring(getSel(ed()).b));
+    check(getText(ed()) == SAMPLE, "moving about changes nothing");
+
+    app.command(CMD_SELECT_ALL);
+    typeKeys(L"x");
+    check(getText(ed()) == L"x", "typing over everything", getText(ed()));
+    typeKeys(L"\xD83D\xDE00");
+    check(getText(ed()) == L"x\xD83D\xDE00", "an emoji", getText(ed()));
+    typeKeys(L"\b");
+    check(getText(ed()) == L"x", "Backspace takes a whole emoji", getText(ed()));
+
+    set(L"find me **here** now");
+    app.go(10);
+    check(getSel(app.preview).a == 8, "go to a place in the source", std::to_wstring(getSel(app.preview).a));
+
+    // Files: nothing is rewritten that was not edited.
+    fs::path f = dir / L"page.md";
+    const std::string text = "Title\n=====\n\n* odd   list\n* __bold__ \n\n\n\n[ref]: x\n\nlast *one*\n";
+    writeFile(f, text);
+    app.open(f);
+    settle();
+    check(app.paged && app.previewExact, "a file opens on the page");
+    check(!SendMessageW(ed(), EM_GETMODIFY, 0, 0), "opening does not modify");
+    pageSelect(L"one");
+    typeKeys(L"two");
+    std::string want = text;
+    want.replace(want.find("one"), 3, "two");
+    check(app.save(app.current, false) && readFile(f) == want, "only the edit is saved", fromUtf8(readFile(f).value_or("")));
+    app.closeTab(app.current);
+    settle();
+    writeFile(dir / L"plain.txt", "a=1\nb=2\n");
+    app.open(dir / L"plain.txt");
+    settle();
+    check(!app.paged, "plain text is not shown as a page");
+    app.closeTab(app.current);
+    settle();
+    check(app.paged, "and the next document is again");
+
+    fs::create_directories(dir / L"images");
+    saveWindowPicture(app.hwnd, dir / L"images" / L"box.png");
+    writeFile(dir / L"shot.md", toUtf8(SAMPLE));
+    app.open(dir / L"shot.md");
+    settle();
+    check(app.previewExact && app.rendered.pictures.size() == 1, "a page with a picture");
+    pageSelect(L"Task open");
+    typeKeys(L"Edited on the page");
+    checkPage("page with a picture after an edit");
+    size_t place = app.rendered.pictures[0].first;
+    check(shown()[place] == 0xFFFC, "the picture is still there");
+    // A click on a task box.
+    size_t box = shown().find(L'\x2610');
+    POINT at{};
+    SendMessageW(app.preview, EM_POSFROMCHAR, (WPARAM)&at, box);
+    SendMessageW(app.preview, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(at.x + 5, at.y + 8));
+    SendMessageW(app.preview, WM_LBUTTONUP, 0, MAKELPARAM(at.x + 5, at.y + 8));
+    settle();
+    check(getText(ed()).find(L"- [x] Edited on the page") != std::wstring::npos, "a task box can be ticked on the page", getText(ed()));
+    setSel(app.preview, 0, 0);
+    app.pageMoved();
+    SendMessageW(app.preview, EM_SCROLLCARET, 0, 0);
+    RedrawWindow(app.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    check(saveWindowPicture(app.hwnd, shots / L"page.png"), "picture of the page");
+    SendMessageW(ed(), EM_SETMODIFY, FALSE, 0);
+    app.closeTab(app.current);
+
+    // A long document has to keep up with typing.
+    std::wstring s;
+    for (int i = 0; s.size() < 116'000; i++) s += L"## Part " + std::to_wstring(i) + L"\n\nSome **bold** text with `code` and a [link](x.md) in it.\n\n- item *one*\n- item two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n";
+    set(s);
+    app.go(s.find(L"text", s.size() / 2));
+    settle();
+    began = GetTickCount64();
+    for (int i = 0; i < 20; i++) SendMessageW(app.preview, WM_CHAR, L'x', 0);
+    timing("20 keystrokes on a long page");
+    check(app.previewExact, "long page positions");
+    set(L"");
+    SendMessageW(ed(), EM_SETMODIFY, FALSE, 0);
+    app.command(CMD_VISUAL);
+    settle();
+    check(!app.paged && IsWindowVisible(ed()), "back to the source");
+}
+
 void files(const fs::path& dir) {
     fs::path a = dir / L"a b.md";
     writeFile(a, "one\ntwo caf\xC3\xA9\n");
@@ -359,6 +545,7 @@ int selfTest(const fs::path& to) {
     app.answer = IDNO;
     if (!app.create(SW_SHOWNOACTIVATE)) return 1;
     app.command(CMD_THEME);  // Light, whatever the system uses
+    app.command(CMD_VISUAL);  // the source editor first
     settle();
     styling();
     editing();
@@ -367,6 +554,7 @@ int selfTest(const fs::path& to) {
     exporting(dir);
     word(dir);
     longDocument();
+    page(dir, target.parent_path());
     for (auto& t : app.docs) SendMessageW(t->edit, EM_SETMODIFY, FALSE, 0);
     SendMessageW(app.hwnd, WM_CLOSE, 0, 0);
     check(fs::exists(dir / L"config" / L"settings.ini", ec), "settings are saved");

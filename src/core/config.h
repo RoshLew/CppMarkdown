@@ -31,7 +31,7 @@ struct Theme {
 struct Settings {
     std::wstring theme = L"System";
     int zoom = 100;
-    bool sidebar = false, sidebarFiles = false, split = true, statusBar = true, sourceMode = false, focus = false, onTop = false, maximized = false;
+    bool sidebar = false, sidebarFiles = false, visual = true, split = true, statusBar = true, sourceMode = false, focus = false, onTop = false, maximized = false;
     int splitPercent = 50;
     std::optional<std::array<int, 4>> window;  // x, y, width, height
     std::vector<fs::path> recentFiles;

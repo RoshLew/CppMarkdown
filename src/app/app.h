@@ -18,6 +18,7 @@
 #include "../core/edit.h"
 #include "../core/md.h"
 #include "../core/text.h"
+#include "../core/visual.h"
 
 // ---- Commands (menu.cpp) ----------------------------------------------------
 
@@ -29,8 +30,9 @@ enum Cmd : int {
     CMD_H0, CMD_H1, CMD_H2, CMD_H3, CMD_H4, CMD_H5, CMD_H6, CMD_TABLE, CMD_CODE_BLOCK, CMD_MATH_BLOCK, CMD_QUOTE, CMD_LIST_ORDERED, CMD_LIST_BULLET,
     CMD_LIST_TASK, CMD_INDENT, CMD_OUTDENT, CMD_RULE, CMD_TOC, CMD_ALERT_NOTE, CMD_ALERT_TIP, CMD_ALERT_IMPORTANT, CMD_ALERT_WARNING, CMD_ALERT_CAUTION,
     CMD_BOLD, CMD_ITALIC, CMD_UNDERLINE, CMD_STRIKE, CMD_CODE, CMD_HIGHLIGHT, CMD_SUP, CMD_SUB, CMD_LINK, CMD_IMAGE,
-    CMD_SOURCE, CMD_SPLIT, CMD_FOCUS, CMD_SIDEBAR, CMD_FILES, CMD_OUTLINE, CMD_STATUS, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET, CMD_FULL_SCREEN,
+    CMD_VISUAL, CMD_SOURCE, CMD_SPLIT, CMD_FOCUS, CMD_SIDEBAR, CMD_FILES, CMD_OUTLINE, CMD_STATUS, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_ZOOM_RESET, CMD_FULL_SCREEN,
     CMD_ON_TOP, CMD_THEME_SYSTEM, CMD_THEMES_FOLDER, CMD_THEMES_RELOAD, CMD_TAB_NEXT, CMD_TAB_PREV, CMD_ESCAPE, CMD_ABOUT,
+    CMD_ROW_BELOW, CMD_COLUMN_RIGHT, CMD_DELETE_ROW, CMD_DELETE_COLUMN,
     CMD_RECENT = 1000, CMD_THEME = 1200, CMD_THEME_LAST = 1399,
 };
 HMENU buildMenu(const std::vector<fs::path>& recent, const std::vector<std::wstring>& themes);
@@ -46,7 +48,8 @@ std::wstring getText(HWND h, bool raw = false);
 void insertText(HWND h, std::wstring_view s);
 void streamRtf(HWND h, const std::string& rtf, bool selectionOnly);
 CHARFORMAT2W formatAt(HWND h, size_t pos);
-void insertPictures(HWND h, const md::Rendered& r);
+// Puts in the pictures between two positions; the selection moves.
+void insertPictures(HWND h, const md::Rendered& r, size_t from = 0, size_t to = SIZE_MAX);
 
 struct LiveView {
     const Theme& theme;
@@ -57,6 +60,8 @@ struct LiveView {
 void restyle(HWND h, const LiveView& v, const md::Doc& doc, size_t reveal, std::vector<size_t>& cache);
 // Larger documents are shown unstyled, so that typing stays quick.
 constexpr size_t LIVE_LIMIT = 600'000;
+// And larger ones than this are edited as source, for the same reason.
+constexpr size_t PAGE_LIMIT = 300'000;
 
 // ---- Windows services (system.cpp) ------------------------------------------
 
@@ -95,6 +100,7 @@ struct Tab {
     bool dirty = true;           // text changed since it was parsed
     bool composing = false;      // an input method is active
     wchar_t swallow = 0;         // character already handled on key down
+    bool noPage = false;         // the control could not show it exactly
 
     Tab() = default;
     Tab(const Tab&) = delete;
@@ -113,6 +119,7 @@ struct App {
     size_t current = 0;
     md::Rendered rendered;
     bool previewExact = false;   // the control agrees with `rendered`
+    bool paged = false;          // the preview is the editor (WYSIWYG)
     bool testing = false;        // no prompts; `answer` is used instead
     int answer = IDNO;
     std::wstring lastMessage;    // shown, or kept when testing
@@ -138,6 +145,7 @@ struct App {
     void applyTheme();
     void layout();
     void setZoom(int z);
+    void pageMoved();            // after the selection on the page has changed
     // Editing
     void apply(const edit::Change& c);
     void go(size_t offset);
@@ -150,6 +158,7 @@ struct App {
     LRESULT onMessage(UINT m, WPARAM w, LPARAM l);
     LRESULT onEdit(Tab& t, UINT m, WPARAM w, LPARAM l);
     LRESULT onPreview(UINT m, WPARAM w, LPARAM l);
+    LRESULT onPage(UINT m, WPARAM w, LPARAM l);
 
 private:
     UINT dpi = 96;
@@ -170,6 +179,28 @@ private:
 
     int px(int v) const { return MulDiv(v, dpi, 96); }
     fs::path themesDir() const { return configDir() / L"themes"; }
+    // Editing on the page. The source control keeps the text, the selection and
+    // the undo history; the page is drawn from it after every change.
+    const Tab* renderedFor = nullptr;
+    edit::Sel placed{}, synced{};  // the page's selection, and its source
+    visual::Ink ink;
+    wchar_t half = 0;              // first half of a surrogate pair
+    bool pageWanted();
+    HWND active() { return paged ? preview : tab().edit; }
+    void setPaged(bool on);
+    bool stream(const md::Rendered& next);
+    void place(bool scroll);
+    void change(const visual::State& s);
+    bool pageCommand(int id);
+    std::wstring askTable();
+    template <class F>
+    void onSource(F f) {
+        if (tab().dirty) refresh();
+        const std::wstring& src = tab().doc.src;
+        auto sel = getSel(tab().edit);
+        sel.b = std::min(sel.b, src.size()), sel.a = std::min(sel.a, sel.b);
+        change(f(visual::Page{tab().doc, rendered}, visual::State{src, sel, ink}));
+    }
     int message(const std::wstring& text, UINT flags = MB_OK | MB_ICONINFORMATION);
     std::wstring ask(const std::wstring& title, const std::wstring& label, const std::wstring& value);
     std::vector<fs::path> pickOpen(bool pictures);

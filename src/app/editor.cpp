@@ -320,10 +320,12 @@ CHARFORMAT2W formatAt(HWND h, size_t pos) {
 }
 
 // RichEdit does not read PNG pictures from RTF, but it can be given them.
-void insertPictures(HWND h, const md::Rendered& r) {
+void insertPictures(HWND h, const md::Rendered& r, size_t from, size_t to) {
     if (r.pictures.empty()) return;
-    SendMessageW(h, EM_SETREADONLY, FALSE, 0);
+    const bool locked = GetWindowLongW(h, GWL_STYLE) & ES_READONLY;
+    if (locked) SendMessageW(h, EM_SETREADONLY, FALSE, 0);
     for (auto& [at, p] : r.pictures) {
+        if (at < from || at >= to) continue;
         IStream* s = SHCreateMemStream((const BYTE*)p->png.data(), (UINT)p->png.size());
         if (!s) continue;
         RICHEDIT_IMAGE_PARAMETERS ip{MulDiv(p->width, 2540, 1440), MulDiv(p->height, 2540, 1440), 0, TA_BASELINE, L"", s};
@@ -332,5 +334,5 @@ void insertPictures(HWND h, const md::Rendered& r) {
         s->Release();
     }
     setSel(h, 0, 0);
-    SendMessageW(h, EM_SETREADONLY, TRUE, 0);
+    if (locked) SendMessageW(h, EM_SETREADONLY, TRUE, 0);
 }

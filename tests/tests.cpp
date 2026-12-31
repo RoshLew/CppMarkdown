@@ -12,6 +12,7 @@
 #include "../src/core/edit.h"
 #include "../src/core/md.h"
 #include "../src/core/text.h"
+#include "../src/core/visual.h"
 #include "zip.h"
 
 static std::atomic<int> passed, failed;
@@ -22,7 +23,7 @@ struct Watch {
     std::wstring input;
     ULONGLONG since = 0;
 };
-static Watch watches[8];
+static Watch watches[10];
 static thread_local Watch* watch = watches;
 static void working(const std::wstring& s) {
     std::lock_guard g(watch->lock);
@@ -335,11 +336,277 @@ static void wordTests() {
     CoUninitialize();
 }
 
+// ---- Editing on the page ----------------------------------------------------
+
+// Sources are written with "\xA6" at the caret, or at both ends of a selection.
+static visual::State S(std::wstring s) {
+    size_t a = s.find(L'\xA6');
+    s.erase(a, 1);
+    size_t b = s.find(L'\xA6');
+    if (b != s.npos) s.erase(b, 1);
+    else b = a;
+    return {s, {a, b}, {}};
+}
+static std::wstring show(const visual::State& s) {
+    std::wstring o = s.text;
+    if (s.sel.a != s.sel.b) o.insert(s.sel.b, L"\xA6");
+    return o.insert(s.sel.a, L"\xA6");
+}
+struct Page {
+    md::Doc doc;
+    md::Rendered view;
+    Page(const visual::State& s) : doc(md::parse(s.text)), view(md::rtf(doc, {}, 9000, {}, s.sel.b)) {}
+    operator visual::Page() const { return {doc, view}; }
+};
+template <class F>
+static visual::State edited(const visual::State& s, F f) {
+    working(s.text);
+    return f(visual::Page(Page(s)), s);
+}
+// Keys: \n Enter, \b Backspace, \x7F Delete, \t Tab, \x01 Shift+Tab, \x02 bold,
+// \x03 italic, \x04 Ctrl+Enter, \x05 Shift+Enter; anything else is typed.
+static visual::State press(visual::State s, std::wstring_view keys) {
+    for (wchar_t k : keys) {
+        Page g(s);
+        working(s.text);
+        switch (k) {
+            case L'\n': s = visual::enter(g, s, false); break;
+            case L'\b': s = visual::backspace(g, s, false); break;
+            case L'\x7F': s = visual::del(g, s, false); break;
+            case L'\t': s = visual::tab(g, s, false); break;
+            case 1: s = visual::tab(g, s, true); break;
+            case 2: s = visual::style(g, s, md::IK::Strong).value_or(s); break;
+            case 3: s = visual::style(g, s, md::IK::Em).value_or(s); break;
+            case 4: s = visual::leave(g, s); break;
+            case 5: s = visual::enter(g, s, true); break;
+            default: s = visual::type(g, s, std::wstring(1, k));
+        }
+    }
+    return s;
+}
+static std::wstring K(const wchar_t* s, std::wstring_view keys) { return show(press(S(s), keys)); }
+
+static void visualTests() {
+    // Paragraphs
+    EQ(K(L"\xA6", L"ab c"), L"ab c\xA6");
+    EQ(K(L"a\xA6", L"\nb"), L"a\n\nb\xA6");
+    EQ(K(L"a\xA6\n", L"\nb"), L"a\n\nb\xA6\n");
+    EQ(K(L"a\xA6\n\nz", L"\nb"), L"a\n\nb\xA6\n\nz");
+    EQ(K(L"a\xA6\n# z", L"\nb"), L"a\n\nb\xA6\n\n# z");
+    EQ(K(L"a\xA6", L"\n\nb"), L"a\n\n\n\nb\xA6");
+    EQ(K(L"a\xA6", L"\n\b"), L"a\xA6");
+    EQ(K(L"a\xA6", L"\n\n\b\b"), L"a\xA6");
+    EQ(K(L"ab \xA6 cd", L"\n"), L"ab\n\n\xA6" L"cd");
+    EQ(K(L"a\n\n\xA6z", L"\n"), L"a\n\n\n\n\xA6z");
+    EQ(K(L"a\n\n\xA6z", L"\b"), L"a\xA6z");
+    EQ(K(L"a\xA6\n\nz", L"\x7F"), L"a\xA6z");
+    EQ(K(L"a\xA6\n\n## z", L"\x7F"), L"a\xA6z");
+    EQ(K(L"a\xA6\nb", L"\x7F"), L"a\xA6" L"b");
+    EQ(K(L"a\xA6 1. b", L"\n"), L"a\n\n\xA6" L"1\\. b");
+    EQ(K(L"a\xA6# b", L"\n"), L"a\n\n\xA6\\# b");
+    EQ(K(L"a\n\n[r]: u\n\n\xA6z", L"\b"), L"a\xA6z\n\n[r]: u\n");  // the hidden definition stays
+    // Styles
+    EQ(K(L"a **b\xA6**", L"c"), L"a **bc\xA6**");
+    EQ(K(L"a **b\xA6** d", L" c"), L"a **b c\xA6** d");
+    EQ(K(L"a **b\xA6**", L" "), L"a **b** \xA6");
+    EQ(K(L"***b\xA6***", L" c"), L"***b c\xA6***");
+    EQ(K(L"**b\xA6**", L"\b"), L"\xA6");
+    EQ(K(L"**b c\xA6**", L"\b"), L"**b** \xA6");
+    EQ(K(L"**b c\xA6**", L"\bd"), L"**b d\xA6**");
+    EQ(K(L"**b\xA6" L"c**", L"\n"), L"**b**\n\n**\xA6" L"c**");
+    EQ(K(L"**bc\xA6**", L"\nd"), L"**bc**\n\nd\xA6");
+    EQ(K(L"**a\xA6" L"b** c *d\xA6" L"e*", L"\b"), L"**a\xA6***e*");
+    EQ(K(L"**a\xA6" L"b** c **d\xA6" L"e**", L"\b"), L"**a\xA6" L"e**");
+    EQ(K(L"**\xA6" L"a\xA6 b**", L"\b"), L"\xA6 **b**");
+    EQ(K(L"a \xA6two\xA6 c", L"\x02"), L"a **\xA6two\xA6** c");
+    EQ(K(L"a **\xA6two\xA6** c", L"\x02"), L"a \xA6two\xA6 c");
+    EQ(K(L"**one \xA6two\xA6 three**", L"\x02"), L"**one** \xA6two\xA6 **three**");
+    EQ(K(L"\xA6" L"a **b\xA6** c", L"\x02"), L"**\xA6" L"a b\xA6** c");
+    EQ(K(L"a **\xA6two\xA6** c", L"\x03"), L"a ***\xA6two\xA6*** c");
+    EQ(K(L"\xA6one\n\ntwo\xA6", L"\x02"), L"**\xA6one**\n\n**two\xA6**");
+    EQ(K(L"a **\xA6two\xA6** c", L"x y"), L"a **x y\xA6** c");
+    EQ(K(L"on\xA6" L"e two", L"\x02"), L"**on\xA6" L"e** two");
+    EQ(K(L"a \xA6", L"\x02xy\x02z"), L"a **xy**z\xA6");
+    EQ(K(L"a \xA6", L"\x02x y"), L"a **x y\xA6**");
+    EQ(K(L"[a\xA6](u)", L"b"), L"[a](u)b\xA6");
+    EQ(K(L"[ab\xA6](u)", L"\bc"), L"[a](u)c\xA6");
+    // Typed Markdown works too
+    EQ(K(L"\xA6", L"# T\nx"), L"# T\n\nx\xA6");
+    EQ(K(L"\xA6", L"- a\nb"), L"- a\n- b\xA6");
+    EQ(K(L"\xA6", L"**b** c"), L"**b** c\xA6");
+    EQ(K(L"\xA6\n\nz", L"```x\ny"), L"```\nx\ny\xA6\n```\n\nz");
+    // Headings
+    EQ(K(L"# T\xA6", L"\n"), L"# T\n\n\xA6");
+    EQ(K(L"# \xA6T", L"\b"), L"\xA6T");
+    EQ(K(L"# a\xA6" L"b ##", L"\n"), L"# a\n\n\xA6" L"b");
+    EQ(K(L"T\xA6\n===", L"\nx"), L"# T\n\nx\xA6");
+    // Lists
+    EQ(K(L"- a\xA6\n- c", L"\nb"), L"- a\n- b\xA6\n- c");
+    EQ(K(L"9. a\xA6", L"\nb"), L"9. a\n10. b\xA6");
+    EQ(K(L"- [x] a\xA6", L"\nb"), L"- [x] a\n- [ ] b\xA6");
+    EQ(K(L"- a\xA6", L"\n\nb"), L"- a\n\nb\xA6");
+    EQ(K(L"- a\n  - b\xA6", L"\n\nc"), L"- a\n  - b\n- c\xA6");
+    EQ(K(L"- a\n- b\xA6", L"\t"), L"- a\n  - b\xA6");
+    EQ(K(L"- a\xA6", L"\t"), L"- a\xA6");
+    EQ(K(L"- a\n  - b\xA6", L"\x01"), L"- a\n- b\xA6");
+    EQ(K(L"- a\n- \xA6" L"b\n- c", L"\b"), L"- a\n\n\xA6" L"b\n\n- c");
+    EQ(K(L"- a\n- b\xA6", L"\b\bc"), L"- a\n\nc\xA6");
+    EQ(K(L"a\n\n- \xA6" L"b", L"\b\b"), L"a\xA6" L"b");
+    // Quotes
+    EQ(K(L"> a\xA6", L"\nb"), L"> a\n>\n> b\xA6");
+    EQ(K(L"> a\xA6", L"\n\nb"), L"> a\n\nb\xA6");
+    EQ(K(L"> \xA6" L"a", L"\b"), L"\xA6" L"a");
+    EQ(K(L"> [!NOTE]\n> \xA6", L"x"), L"> [!NOTE]\n> x\xA6");
+    EQ(K(L"> - a\xA6", L"\nb"), L"> - a\n> - b\xA6");
+    // Code
+    EQ(K(L"```\na\xA6\n```", L"\n b"), L"```\na\n b\xA6\n```");
+    EQ(K(L"- ```\n  a\xA6\n  ```", L"\nb"), L"- ```\n  a\n  b\xA6\n  ```");
+    EQ(K(L"```\na\xA6\n```\n", L"\x04z"), L"```\na\n```\n\nz\xA6\n");
+    EQ(K(L"```\na\n```\xA6", L""), L"```\na\n```\xA6");
+    // Tables
+    EQ(K(L"| a\xA6 | b |\n|---|---|\n| 1 | 2 |", L"|x"), L"| a\\|x\xA6 | b |\n|---|---|\n| 1 | 2 |");
+    EQ(K(L"| a\xA6 | b |\n|---|---|\n| 1 | 2 |", L" c"), L"| a c\xA6 | b |\n|---|---|\n| 1 | 2 |");
+    EQ(K(L"| a\xA6 | b |\n|---|---|\n| 1 | 2 |", L"\nx"), L"| a | b |\n|---|---|\n| 1x\xA6 | 2 |");
+    EQ(K(L"| a | b |\n|---|---|\n| 1 | 2\xA6 |", L"\tx"), L"| a | b |\n|---|---|\n| 1 | 2 |\n| x\xA6 |  |");
+    EQ(K(L"| a | b |\n|---|---|\n| 1\xA6 |", L"\tx"), L"| a | b |\n|---|---|\n| 1 | x\xA6 |");
+    EQ(K(L"| a | b |\n|---|---|\n| \xA6" L"1 | 2\xA6 |", L"\b"), L"| a | b |\n|---|---|\n| \xA6 |  |");
+    auto T = [](const wchar_t* s, visual::Table t) { return show(edited(S(s), [&](auto g, auto& x) { return visual::table(g, x, t); })); };
+    EQ(T(L"| a\xA6 | b |\n|---|---|\n| 1 | 2 |", visual::Table::RowBelow), L"| a | b |\n|---|---|\n| \xA6 |  |\n| 1 | 2 |");
+    EQ(T(L"| a | b |\n|---|---|\n| 1\xA6 | 2 |", visual::Table::DeleteRow), L"| a\xA6 | b |\n|---|---|");
+    EQ(T(L"| a\xA6 | b |\n|---|---|\n| 1 | 2 |", visual::Table::DeleteColumn), L"|\xA6 b |\n|---|\n| 2 |");
+    OK(md::parse(edited(S(L"| a\xA6 | b |\n|---|---|\n| 1 | 2 |"), [](auto g, auto& x) { return visual::table(g, x, visual::Table::ColumnRight); }).text).blocks[0].cells[1].size() == 3);
+    // Selections over several blocks
+    EQ(K(L"a\xA6" L"b\n\n| x |\n|---|\n\nc\xA6" L"d", L"\b"), L"a\xA6" L"d");
+    EQ(K(L"# a\xA6" L"b\n\n- c\n- d\xA6" L"e", L"\b"), L"# a\xA6" L"e");
+    EQ(K(L"\xA6" L"a\n\n# \xA6" L"b", L"\b"), L"# \xA6" L"b");
+    // Commands
+    auto C = [](const wchar_t* s, auto f) { return show(edited(S(s), f)); };
+    using edit::Prefix;
+    EQ(C(L"a\nb\xA6", [](auto g, auto& s) { return visual::heading(g, s, 2); }), L"## a b\xA6");
+    EQ(C(L"- a\xA6", [](auto g, auto& s) { return visual::heading(g, s, 1); }), L"- # a\xA6");
+    EQ(C(L"### a\xA6", [](auto g, auto& s) { return visual::heading(g, s, 0); }), L"a\xA6");
+    EQ(C(L"a\n\n\xA6", [](auto g, auto& s) { return visual::heading(g, s, 1); }), L"a\n\n# \xA6");
+    EQ(C(L"\xA6" L"a\n\nb\n\nc\xA6", [](auto g, auto& s) { return visual::list(g, s, Prefix::Ordered); }), L"1. \xA6" L"a\n2. b\n3. c\xA6");
+    EQ(C(L"- \xA6" L"a\n- b\xA6", [](auto g, auto& s) { return visual::list(g, s, Prefix::Bullet); }), L"\xA6" L"a\n\nb\xA6");
+    EQ(C(L"- a\xA6", [](auto g, auto& s) { return visual::list(g, s, Prefix::Task); }), L"- [ ] a\xA6");
+    EQ(C(L"a\n\nb\xA6", [](auto g, auto& s) { return visual::quote(g, s); }), L"a\n\n> b\xA6");
+    EQ(C(L"> a\n>\n> b\xA6", [](auto g, auto& s) { return visual::quote(g, s); }), L"a\n\nb\xA6");
+    EQ(C(L"a\n\nb\xA6", [](auto g, auto& s) { return visual::move(g, s, true); }), L"b\xA6\n\na");
+    EQ(C(L"- a\xA6\n- b", [](auto g, auto& s) { return visual::move(g, s, false); }), L"- b\n- a\xA6");
+    EQ(C(L"see \xA6this\xA6", [](auto g, auto& s) { return visual::link(g, s, L"u"); }), L"see [this](u)\xA6");
+    EQ(C(L"\xA6\n\nz", [](auto g, auto& s) { return visual::paste(g, s, L"# T\n\n- a\n"); }), L"# T\n\n- a\xA6\n\nz");
+    EQ(C(L"- a\xA6", [](auto g, auto& s) { return visual::paste(g, s, L"b c"); }), L"- ab c\xA6");
+    auto Y = [](const wchar_t* s) { auto x = S(s); return visual::copy(Page(x), x.sel); };
+    EQ(Y(L"a **b\xA6" L"c** d\xA6" L"e"), L"**c** d");
+    EQ(Y(L"a **\xA6" L"bc\xA6** d"), L"**bc**");
+}
+
+// Editing anywhere on a page changes what was edited and nothing else.
+static void visualEverywhere() {
+    const std::wstring src =
+        L"# Ti *tle*\n\nSome **bold *both* x** and `co de` ~~s~~ [li **n**k](u) a\\*b &amp; H~2~O.\nsecond line  \nthird\\\nfourth\n\n- one\n- [x] two **b**\n  - deep\n  - \n\n"
+        L"1. n\n\n2. m\n\n> quo *te*\n> more\n>\n> last\n\n> [!TIP]\n> tip\n\n| a | **b** |\n|---|:-:|\n| `x\\|y` | |\n| 1 |\n\n```c\nint x;\n\n  y\n```\n\nSet\n===\n\n---\n\n<div>\nh\n</div>\n\n$$\nq\n$$\n\nf[^1] \xD83D\xDE00 end\n\n[^1]: note\n";
+    visual::State base{src, {0, 0}, {}};
+    Page g(base);
+    auto& r = g.view;
+    EQ(r.text.size(), r.length);
+    for (auto& s : r.map) OK(s.view + s.vlen <= r.length && s.src + s.slen <= src.size());
+    for (size_t i = 1; i < r.map.size(); i++) OK(r.map[i].src >= r.map[i - 1].src && r.map[i].view >= r.map[i - 1].view + r.map[i - 1].vlen);
+    for (size_t v = 0; v <= r.length; v++) {
+        if (!visual::onText(r, v)) continue;
+        if (v < r.length && r.text[v] >= 0xDC00 && r.text[v] < 0xE000) continue;
+        // Nowhere to stop inside something that goes as a whole.
+        if (std::any_of(r.map.begin(), r.map.end(), [&](const md::Seg& q) { return q.vlen != q.slen && q.view < v && v < q.view + q.vlen; })) continue;
+        size_t p = visual::toSource(r, v, true);
+        const size_t shown = visual::toView(r, p);
+        if (shown != v) printf("position %zu came back as %zu\n", v, shown);
+        OK(shown == v);
+        visual::State s{src, {p, p}, {}};
+        auto leaf = std::upper_bound(r.map.begin(), r.map.end(), p, [](size_t x, const md::Seg& q) { return x < q.src; })[-1].leaf;
+        const bool solid = r.leaves[leaf].kind == md::LeafKind::Solid;
+        const auto where = L"at " + std::to_wstring(v) + L": ";
+        auto want = [&](const std::wstring& got, const std::wstring& expected) {
+            if (got == expected) return OK(true);
+            size_t d = 0;
+            while (d < got.size() && d < expected.size() && got[d] == expected[d]) d++;
+            size_t k = d > 15 ? d - 15 : 0;
+            EQ(where + got.substr(k, 40), where + expected.substr(k, 40));
+        };
+        // Raw HTML is only that while its line starts with the tag.
+        const bool tag = src.substr(p, 5) == L"<div>";
+        if (!solid && !tag && r.leaves[leaf].kind != md::LeafKind::Blank) {
+            working(where);
+            auto t = visual::type(g, s, L"x");
+            want(Page(t).view.text, r.text.substr(0, v) + L"x" + r.text.substr(v));
+            EQ(visual::toView(Page(t).view, t.sel.b), v + 1);
+            // Back to exactly where it was.
+            auto u = visual::backspace(Page(t), t, false);
+            want(Page(u).view.text, r.text);
+        }
+        // Text is never lost by Enter, wherever it is pressed.
+        auto letters = [](const std::wstring& x) {
+            std::wstring o;
+            for (wchar_t c : x)
+                if (iswalpha(c) || (c >= 0xD800 && c < 0xE000)) o += c;
+            return o;
+        };
+        auto e = visual::enter(g, s, false);
+        want(letters(Page(e).view.text), letters(r.text));
+        // A selection from here on, deleted. Bullets and titles are not text.
+        auto own = [](const md::Rendered& page, size_t a, size_t b) {
+            std::wstring o;
+            for (auto& q : page.map)
+                for (size_t i = q.view; i < q.view + q.vlen; i++)
+                    if ((i < a || i >= b) && iswalpha(page.text[i])) o += page.text[i];
+            return o;
+        };
+        for (size_t n : {1, 7, 40}) {
+            edit::Sel w = visual::toSource(r, edit::Sel{v, std::min(v + n, r.length)}, src.size());
+            if (w.a >= w.b) continue;
+            visual::State q{src, w, {}};
+            auto o = visual::backspace(g, q, false);
+            OK(o.sel.b <= o.text.size());
+            want(own(Page(o).view, 0, 0), own(r, v, v + n));
+        }
+    }
+}
+// No command may crash or lose its place, whatever the source and selection.
+static void visualRandom(const std::wstring& s, unsigned& x) {
+    auto next = [&](size_t n) { return (x = x * 1103515245 + 12345) / 65536 % n; };
+    size_t a = next(s.size() + 1), b = next(3) ? a : next(s.size() + 1);
+    visual::State t{s, {std::min(a, b), std::max(a, b)}, {}};
+    for (int k = 0; k < 4; k++) {
+        Page g(t);
+        const auto before = t;
+        const int op = (int)next(14);
+        switch (op) {
+            case 0: t = visual::type(g, t, L"x"); break;
+            case 1: t = visual::type(g, t, L" "); break;
+            case 2: t = visual::enter(g, t, false); break;
+            case 3: t = visual::backspace(g, t, next(2)); break;
+            case 4: t = visual::del(g, t, next(2)); break;
+            case 5: t = visual::tab(g, t, next(2)); break;
+            case 6: t = visual::style(g, t, next(2) ? md::IK::Strong : md::IK::Under).value_or(t); break;
+            case 7: t = visual::heading(g, t, (int)next(4)); break;
+            case 8: t = visual::list(g, t, edit::Prefix(1 + next(3))); break;
+            case 9: t = visual::quote(g, t); break;
+            case 10: t = visual::table(g, t, visual::Table(next(4))); break;
+            case 11: t = visual::move(g, t, next(2)); break;
+            case 12: visual::copy(g, t.sel), t = visual::paste(g, t, L"p\n\n- q"); break;
+            case 13: t = visual::link(g, t, L"u"), t = visual::block(Page(t), t, L"---", 3); break;
+        }
+        if (t.sel.a > t.sel.b || t.sel.b > t.text.size()) {
+            printf("selection %zu..%zu of %zu after step %d from:\n%s\n", t.sel.a, t.sel.b, t.text.size(), op, toUtf8(before.text).c_str());
+            return OK(false);
+        }
+    }
+}
+
 // Every operation on one input; crashes and hangs are what is looked for.
 static void everything(const std::wstring& s) {
     working(s);
     auto d = md::parse(s);
-    md::html(d), md::plain(d), md::rtf(d, {}, 9000, {});
+    md::html(d), md::plain(d), md::rtf(d, {}, 9000, {}), md::rtf(d, {}, 9000, {}, s.size() / 2);
     for (auto& l : md::style(d))
         for (auto& x : l.spans)
             if (x.a >= x.b || x.b > l.len) {
@@ -371,12 +638,14 @@ static void hostileTests() {
 }
 // Random mixtures of syntax, always the same ones.
 static void randomTests(unsigned x, int count) {
+    unsigned y = x;
     const wchar_t* bits[] = {L"*", L"**", L"_", L"`", L"```\n", L"\n", L"\n\n", L"> ", L"- ", L"1. ", L"    ", L"\t", L"[", L"]", L"(", L")", L"!", L"<u>", L"</u>", L"|", L"|-|\n", L"#", L" ",
                              L"a", L"word ", L"$", L"$$", L"==", L"~~", L"~", L"^", L"[^a]", L"[^a]: ", L"[r]: x\n", L"---\n", L"\\", L"&amp;", L"http://a.b", L"[ ] ", L"<div>", L"\xD83D\xDE00"};
     for (int i = 0; i < count; i++) {
         std::wstring s;
         for (int k = 0; k < 24; k++) s += bits[(x = x * 1103515245 + 12345) / 65536 % std::size(bits)];
         everything(s);
+        if (i % 4 == 0) visualRandom(s, y);
     }
     passed++;
 }
@@ -412,6 +681,8 @@ int main(int argc, char** argv) {
     start([] { htmlTests(), blockTests(), styleTests(); });
     start([] { editTests(), fileTests(), configTests(); });
     start(wordTests);
+    start(visualTests);
+    start(visualEverywhere);
     start(hostileTests);
     for (unsigned seed : {1u, 2u, 3u, 4u}) start([seed] { randomTests(seed, 5000); });
     while (left) {
